@@ -22,7 +22,9 @@ typedef struct {
     int     fd;
     int64_t off;       /* offset assoluto del dato dentro al file */
     int64_t nbytes;
-    int     dtype;     /* 0=BF16 1=F16 2=F32 */
+    int     dtype;     /* 0=BF16 1=F16 2=F32 3=U8/I8 */
+    int     ndim;
+    int64_t shape[3]; /* first dimensions; enough for model-specific leading-axis slices */
     int64_t numel;
 } st_tensor;
 
@@ -181,7 +183,16 @@ static void st_init(shards *S, const char *snap_dir) {
             const char *dot = strrchr(e->d_name, '.');
             if (dot && !strcmp(dot, ".safetensors")) {  /* model.safetensors o model-0000N-of-... */
                 if (nf >= ST_MAX_SHARDS) { fprintf(stderr, "too many shards (>%d): raise ST_MAX_SHARDS\n", ST_MAX_SHARDS); exit(1); }
-                snprintf(files[nf++], 1024, "%s/%s", snap_dir, e->d_name);
+                size_t dir_len = strlen(snap_dir), name_len = strlen(e->d_name);
+                if (dir_len + 1 + name_len >= sizeof(files[nf])) {
+                    closedir(d);
+                    fprintf(stderr, "safetensors path is too long\n");
+                    exit(1);
+                }
+                memcpy(files[nf], snap_dir, dir_len);
+                files[nf][dir_len] = '/';
+                memcpy(files[nf] + dir_len + 1, e->d_name, name_len + 1);
+                nf++;
             }
         }
         closedir(d);
@@ -210,7 +221,9 @@ static void st_init(shards *S, const char *snap_dir) {
             if (S->n == S->cap) { S->cap *= 2; S->t = realloc(S->t, S->cap*sizeof(st_tensor)); }
             st_tensor *t = &S->t[S->n++];
             t->name = strdup(name); t->fd = fd; t->off = data_start + a0;
-            t->nbytes = b0 - a0; t->dtype = st_dtype_code(dt->str); t->numel = numel;
+            t->nbytes = b0 - a0; t->dtype = st_dtype_code(dt->str); t->ndim = shp->len;
+            for (int k = 0; k < t->ndim && k < 3; k++) t->shape[k] = (int64_t)shp->kids[k]->num;
+            t->numel = numel;
         }
         free(arena); /* i jval restano leakati: ok, una tantum all'avvio */
         free(hdr);
@@ -283,6 +296,30 @@ static void st_read_raw(shards *S, const char *name, void *out, int drop) {
     if (!t) { fprintf(stderr, "missing tensor: %s\n", name); exit(1); }
     if (pread(t->fd, out, t->nbytes, t->off) != t->nbytes) { perror("pread raw"); exit(1); }
     if (drop) posix_fadvise(t->fd, t->off, t->nbytes, POSIX_FADV_DONTNEED);
+}
+
+/* Reads one leading-axis slice from a raw U8/I8 tensor without loading its peers. */
+static int st_read_axis0_slice_raw(shards *S, const char *name, int64_t index,
+                                   int64_t expected_axis0, void *out, size_t cap,
+                                   size_t *bytes_out, int drop) {
+    st_tensor *t = st_find(S, name);
+    if (!t || !out || !bytes_out || t->dtype != 3 || t->ndim < 1 ||
+        expected_axis0 <= 0 || t->shape[0] != expected_axis0 ||
+        index < 0 || index >= expected_axis0 || t->numel <= 0 ||
+        t->numel % expected_axis0 != 0 || t->nbytes != t->numel) return -1;
+    int64_t slice_bytes = t->numel / expected_axis0;
+    if (slice_bytes <= 0 || (uint64_t)slice_bytes > SIZE_MAX || cap < (size_t)slice_bytes ||
+        index > (INT64_MAX - t->off) / slice_bytes) return -1;
+    int64_t off = t->off + index * slice_bytes;
+    int64_t done = 0;
+    while (done < slice_bytes) {
+        ssize_t n = pread(t->fd, (char *)out + done, (size_t)(slice_bytes - done), off + done);
+        if (n <= 0) return -1;
+        done += n;
+    }
+    if (drop) posix_fadvise(t->fd, off, slice_bytes, POSIX_FADV_DONTNEED);
+    *bytes_out = (size_t)slice_bytes;
+    return 0;
 }
 
 /* legge una FETTA di un tensore: n_elems a partire dall'elemento elem_off.
