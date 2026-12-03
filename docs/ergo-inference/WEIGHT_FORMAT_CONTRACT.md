@@ -4,6 +4,8 @@
 
 The user's original sub-1-bit tensor-quantization method has **not been identified from the retained source history or code**. “Below 1 bit/weight” alone is not a serialization or kernel specification. Do not label LittleBit, MXFP4, or low-rank binary factors as the user's original method. The runtime may be designed with a format registry now, but implementing the original format requires its exact source revision/spec, codebook, packing, scales, axes, and decoder. If that pointer is unavailable, the agent must ask rather than substitute.
 
+Historical-session searches did surface a separate Kimi/MXFP4 discussion of 2-bit base codes plus two auxiliary bitmaps. That proposal is a multi-bit representation (the session's entropy estimate was about 3.67 bits/value including its scale coding), not the unidentified below-1-bit tensor-in-place method and not an Ergo artifact.
+
 ## Common manifest required for every artifact family
 
 Every converted weight set must be accompanied by a versioned manifest recording:
@@ -61,9 +63,13 @@ Current quantizer manifest identifies `format`, method/revision/license, source 
 - `rank`: scalar int64.
 - `format_version`: scalar int64 `1`.
 
+The current local quantizer serializes `U_bits` and `V_bits` as byte arrays using `np.packbits(..., axis=1, bitorder="little")`: `U_bits` shape is `[D0, ceil(rank/8)]`, and `V_bits` shape is `[rank, ceil(D1/8)]`. Bits are least-significant-bit first within each byte; zero padding fills the unused high bits of the final byte in a row. This is the custom NPZ contract for `ergo-littlebit-expert-v1`; it is **not** the upstream LittleBit `state_dict` packing, which uses row-major 32-bit words. Do not treat those layouts as interchangeable.
+
 Unpacked signs are `1 - 2*bit`. The reconstructed matrix is:
 
 `W_hat = ((U_sign * scale_out[:,None]) @ (V_sign * scale_rank[:,None])) * scale_in[None,:]`
+
+Axis naming needs care: the local Ergo quantizer passes the source matrix `[D0,D1]` to a temporary `torch.nn.Linear(in_features=D1, out_features=D0)` only to run LittleBit's factor decomposition. It does not call `LittleBitLinear.forward` as the Ergo projection. Ergo's pinned checkpoint stores these expert matrices input-major and its forward uses `X @ W`; the exported factors are interpreted as `[input,rank]` and `[rank,output]` and the Colibri reference computes that operator directly. Reusing the upstream module's `nn.Linear` forward without an explicit transpose/parity check would reverse the operation's axes.
 
 For Ergo expert operators, the reference call is `Y = X @ W_hat`, with `D0=input_width` and `D1=output_width`. Thus an Ergo `up_proj` uses `original_shape=[8192,4096]`; `down_proj` uses `[4096,8192]`. This is the saved matrix order in the existing operator path, not PyTorch `nn.Linear.weight` order.
 
@@ -79,17 +85,17 @@ Do not form `W_hat` in the normal inference path. A fully decoded matrix may be 
 - actual file bytes and `artifact_bpw = npz_file_bytes * 8 / (D0*D1)`;
 - model-native output fidelity after serialize/reload.
 
-An earlier candidate estimate was about `0.8109504451 bpw`; recompute from each actual file/manifest and do not extrapolate it to dense, shared, attention, embeddings, or LM head.
+For the checked-in quantizer formula at target `0.8` and dimensions `8192×4096` (or the reverse), the estimator gives `2165.713...`, rounded down to rank `2160`. The analytic payload is `rank*(D0+D1+16)+16*(D0+D1) = 26,773,248` bits over `33,554,432` original weights, or `0.7979049683 bpw`. This is a source-derived payload estimate, not a measured artifact rate. A prior note's `0.8109504451 bpw` cannot be reproduced from this formula/rank and is unverified; do not use it as a measured rate. Compute `artifact_bpw` from actual NPZ bytes when an authorized artifact is available, and do not extrapolate this candidate to dense, shared, attention, embeddings, or LM head.
 
-## Variant 3 — LittleBit plus selected rank-2 residual overlay
+## Variant 3 — LittleBit plus optional low-rank residual overlay
 
-The current layer-1 tuning experiment uses a separate rank-2 residual correction on top of the selected LittleBit base projection:
+A prior session note described a selected rank-2 residual experiment, but no corresponding artifact is present in the allowed local repository/scratch trees and the separate Strix run was not inspected. The local tuner source supports a configurable residual rank and writes NPZ keys `A`, `B`, and `metadata_json`; `A`/`B` are serialized FP16 and its operator adds:
 
 `Y = X @ W_hat + (X @ A) @ B`
 
-with `A:[input_width,2]`, `B:[2,output_width]`, FP16 serialized factors, applied in the same orientation as the selected base matrix. Up and down adapters are selected per expert/projection on validation; down traces were built only from train/validation using that expert’s selected up adapter. Exact adapter filename/key layout must be read from the generated training artifact—do not assume the names or shape ordering based only on this summary. Keep adapters independently hashed/versioned and account their bytes separately. Do not blend or rescale the correction unless the saved reference operator says so.
+The local source initializes `A:[input_width,rank]`, `B:[rank,output_width]` and validates these against the base projection. This describes the generator contract only; it does not establish that a current run selected rank 2, that a particular saved file has this schema, or that the adapter has been validated after serialization. Keep adapter hashes/bytes separate and never blend or rescale the correction unless the saved reference operator says so. The C inference path does not yet load or apply adapters.
 
-Test scoring remains deferred until the selection choices are frozen; the inference implementation must not score or tune against the test split.
+Test scoring remains deferred until all validation choices freeze; the inference branch must not score or tune against the test split.
 
 ## Variant 4 — MXFP4 candidate (experimental)
 

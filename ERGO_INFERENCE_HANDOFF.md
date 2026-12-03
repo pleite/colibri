@@ -1,6 +1,6 @@
 # Ergo inference handoff
 
-Colibri-based implementation workspace for an Ergo runner that streams weights from disk and uses bounded packed/expanded expert caches. This repository is a **design + handoff**, not a completed Ergo inference engine.
+Colibri-based workspace for an Ergo runner that streams weights from disk and uses bounded packed/expanded expert caches. It now includes an initial CPU factor-space operator for the separate LittleBit candidate; it is **not** a completed artifact loader, model executor, or end-to-end inference engine.
 
 ## Start here
 
@@ -16,8 +16,13 @@ Colibri-based implementation workspace for an Ergo runner that streams weights f
 - Ergo checkpoint: `Amazon-FMR-Ergo-bf16`, revision `f47e685ec4b5095a0880e05cc514a4026859f9ed`.
 - The original user sub-1-bit method is **not identified**. Do not silently call LittleBit the original method or replace it with a convenient quantizer. The LittleBit artifact is a separately labeled candidate.
 - The current `c/ergo_stream.h` path is an experimental raw MXFP4 slice loader with a synthetic fixture—not a validated target-artifact decoder, cache, model executor, or end-to-end inference path.
+- `c/ergo_littlebit.h` now evaluates the v1 LittleBit candidate directly in factor space; its synthetic dense-oracle fixture passes. It expects packed factors and already-decoded float scale vectors. There is still no NPZ parser, real artifact/header test, adapter loader, or full Ergo execution.
+- Local CPU build/test: `make -B test-c` passed, including `tests/test_ergo_littlebit` and `tests/test_ergo_stream`. The scratch Python NPZ/operator suite was attempted with CPU/offline settings and failed before tests ran: `ModuleNotFoundError: No module named 'numpy'`. The active host `python3` also lacks `safetensors` and `transformers`; no serialized-artifact test pass is claimed.
+- Source audit found no Ergo LittleBit NPZ/manifest or Ergo checkpoint index in the allowed local repository/scratch locations. The separate Strix run's outputs were not inspected.
+- NPU/GPU feasibility findings and the factor-space recommendation are recorded in [`docs/ergo-inference/INFERENCE_DESIGN.md`](docs/ergo-inference/INFERENCE_DESIGN.md). The checked-in candidate rank estimator gives rank 2160 and analytic 0.7979049683 bpw for 8192×4096 projections; the older 0.8109504451 bpw note is not reproducible from that formula and is marked unverified. No accelerator benchmark or active-run access occurred.
+- Contributor skill: [`skills/ergo-inference/SKILL.md`](skills/ergo-inference/SKILL.md); a corresponding Hermes skill is installed in the active profile.
 - No checkpoint weights, quantized weight files, traces, prompts, adapters, or run outputs belong in Git. Keep them outside the repository and record only sanitized manifests/hashes when needed.
-- Layer-1 tuning is a separate running task and must not be modified, restarted, or scored on test before validation choices are frozen.
+- The separate user-managed Strix Halo quantization/tuning run may be active; this inference branch must not inspect its artifacts/outputs, alter them, restart services, or score its test split.
 
 ## Repository intent
 
