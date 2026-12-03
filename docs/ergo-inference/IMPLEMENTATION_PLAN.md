@@ -2,7 +2,7 @@
 
 > For the implementing agent: use this as the task order and acceptance contract. The repo contains a design and experimental slice-loader fixture, not a finished model runtime.
 
-**Goal:** Implement an Ergo C runtime in Colibri that streams tensors/experts from disk with correct cache behavior, validated BF16 reference semantics, and pluggable LittleBit/MXFP4 variants without loading the complete model. `c/ergo_littlebit.h` now contains a CPU in-memory factor-space reference slice plus a synthetic dense-oracle fixture; the repository still has no NPZ loader, real-artifact compatibility test, or full model runtime.
+**Goal:** Implement an Ergo C runtime in Colibri that streams tensors/experts from disk with correct cache behavior, validated BF16 reference semantics, and pluggable LittleBit/MXFP4 variants without loading the complete model. `c/ergo_littlebit.h` contains the CPU factor-space reference slice; `c/ergo_littlebit_file.h` reads the explicitly separate `.elbb` candidate format. Neither is a finished model runtime.
 
 **Architecture:** Keep `glm.c`/`qwen35_moe.c` unchanged as architecture-specific engines. Add a dedicated Ergo implementation and model catalogue, a tested slice-reader/cache layer, and format adapters. CPU reference first; optional accelerator kernels and HTTP serving only after correctness.
 
@@ -55,12 +55,12 @@
 **Likely files:** new `c/ergo/formats/*`, synthetic tests, format manifests/docs.
 
 1. Define a versioned format registry and shared manifest validation contract.
-2. Implement BF16 reference first; add LittleBit candidate separately using the exact NPZ arrays, bit order, FP16 scales, matrix orientation, `X @ W` operation, and source formula in `WEIGHT_FORMAT_CONTRACT.md`.
+2. Add LittleBit candidate separately, converting its exact NPZ arrays through `c/tools/ergo_littlebit_export.py` to `ergo-littlebit-colibri-v1`; validate packed factors, scales, orientation, and `X @ W` semantics.
 3. Add MXFP4 only after a real artifact header confirms payload orientation, nibble order, E2M1 table, scale exponent convention, block size, and per-layer names. Update or reject the experimental loader assumptions accordingly.
 4. For each format, serialize/reload known vectors and compare against an independent reference decoder. Measure effective bpw from actual file bytes, not requested target bpw.
 5. If the original user sub-bit method is identified, add it as its own format ID and reference decoder; do not alias it to an existing candidate.
 
-**Current verified slice:** `c/ergo_littlebit.h` implements only the in-memory CPU factor-space operator for `ergo-littlebit-expert-v1`. `make -B test-c` passed the full C test target, including this synthetic dense-oracle fixture and the MXFP4 slice-loader fixture. No NPZ parsing, serialized artifact reload in C, adapter application, real artifact header, or Ergo layer/model forward is implemented or validated. The scratch Python NPZ/operator suite was attempted with CPU/offline settings and failed during import with `ModuleNotFoundError: No module named 'numpy'`; the active host `python3` also lacks `safetensors` and `transformers`. No serialized-artifact test pass is established.
+**Current verified slice:** `c/ergo_littlebit.h` implements the in-memory CPU factor-space operator for the separate `ergo-littlebit-expert-v1` candidate. `c/ergo_littlebit_file.h` reads the explicitly specified `.elbb` v1 binary export and validates header, payload lengths, CRC-32, padding, finite scales, and EOF. A stdlib-only exporter converts one NPZ expert at a time and records hashes and bpw. Synthetic C and Python fixtures pass dense-oracle, format, integrity, corruption, and output-atomicity tests. No real artifact, real model forward, adapter application, or full Ergo execution is validated.
 
 **Done when:** malformed manifests fail; exact fixtures cover all byte/scale axes; real artifact decode passes before cache integration.
 

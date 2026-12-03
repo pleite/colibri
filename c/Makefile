@@ -68,7 +68,7 @@ PYTHON    ?= python3
 VULKAN_AVAILABLE ?= $(shell printf '#include <vulkan/vulkan.h>\nint main(void){return 0;}\n' | $(CC) -x c - -lvulkan -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
 BACKEND_OBJ :=
 BACKEND_OBJ += backend_runtime.o
-TEST_BINS = tests/test_json$(EXE) tests/test_st$(EXE) tests/test_ergo_stream$(EXE) tests/test_ergo_littlebit$(EXE) tests/test_tier$(EXE) tests/test_grammar$(EXE) tests/test_qwen35_moe$(EXE) tests/test_backend_npu$(EXE) tests/test_backend_runtime$(EXE) tests/test_backend_parallel$(EXE)
+TEST_BINS = tests/test_json$(EXE) tests/test_st$(EXE) tests/test_ergo_stream$(EXE) tests/test_ergo_littlebit$(EXE) tests/test_ergo_littlebit_file$(EXE) tests/test_tier$(EXE) tests/test_grammar$(EXE) tests/test_qwen35_moe$(EXE) tests/test_backend_npu$(EXE) tests/test_backend_runtime$(EXE) tests/test_backend_parallel$(EXE)
 ifeq ($(VULKAN_AVAILABLE),1)
 TEST_BINS += tests/test_backend_vulkan$(EXE)
 endif
@@ -254,6 +254,9 @@ tests/test_ergo_stream$(EXE): tests/test_ergo_stream.c ergo_stream.h st.h json.h
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_ergo_littlebit$(EXE): tests/test_ergo_littlebit.c ergo_littlebit.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_ergo_littlebit_file$(EXE): tests/test_ergo_littlebit_file.c ergo_littlebit_file.h ergo_littlebit.h
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_tier$(EXE): tests/test_tier.c tier.h

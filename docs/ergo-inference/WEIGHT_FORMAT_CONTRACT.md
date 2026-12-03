@@ -63,6 +63,21 @@ Current quantizer manifest identifies `format`, method/revision/license, source 
 - `rank`: scalar int64.
 - `format_version`: scalar int64 `1`.
 
+### Colibri binary export contract (`ergo-littlebit-colibri-v1`, `.elbb`)
+
+`c/tools/ergo_littlebit_export.py` converts the above NPZ bundle into two per-projection `.elbb` files plus a manifest. This is a serialization adapter; it does not quantize, validate a real model forward, or recover the unidentified original method.
+
+The 56-byte header is little-endian:
+
+- bytes `0..3`: ASCII `ELBB`; `4..5`: version `1` (`u16`); `6..7`: header size `56` (`u16`);
+- `8..11`: input width; `12..15`: output width; `16..19`: rank; `20..23`: flags `0` (all `u32`);
+- `24..31`: U byte count; `32..39`: V byte count; `40..47`: scale byte count (all `u64`);
+- `48..51`: CRC-32/ISO-HDLC over the entire payload; `52..55`: reserved zero bytes.
+
+Payload has no gaps: U rows `[input,ceil(rank/8)]`, V rows `[rank,ceil(output/8)]`, then `scale_out[input]`, `scale_rank[rank]`, and `scale_in[output]` as IEEE FP16 little-endian. Zero high padding bits are required. The C loader verifies header/version, dimensions and exact lengths, CRC, zero padding, finite scales, and EOF before publishing buffers; it converts scales to float32 for the factor-space operator. Manifest records source and output SHA-256, source revisions/license, layer/expert, dimensions, and actual artifact bits per original weight. The `.elbb` bpw includes its fixed header and payload; the JSON manifest is separate.
+
+The C fixture validates the file loader against an independently computed dense oracle, CRC corruption, and trailing data. It does not establish compatibility with any real Ergo LittleBit artifact or prove model-level fidelity. Do not copy real data or outputs into the Colibri repository.
+
 The current local quantizer serializes `U_bits` and `V_bits` as byte arrays using `np.packbits(..., axis=1, bitorder="little")`: `U_bits` shape is `[D0, ceil(rank/8)]`, and `V_bits` shape is `[rank, ceil(D1/8)]`. Bits are least-significant-bit first within each byte; zero padding fills the unused high bits of the final byte in a row. This is the custom NPZ contract for `ergo-littlebit-expert-v1`; it is **not** the upstream LittleBit `state_dict` packing, which uses row-major 32-bit words. Do not treat those layouts as interchangeable.
 
 Unpacked signs are `1 - 2*bit`. The reconstructed matrix is:
