@@ -33,6 +33,17 @@ static uint8_t get_nibble(const uint8_t *packed, size_t index) {
     return (uint8_t)((packed[index / 2] >> ((index & 1u) * 4u)) & 0x0fu);
 }
 
+static uint32_t crc32_bitwise_reference(const uint8_t *data, size_t size) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^
+                (0xedb88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+    return crc ^ 0xffffffffu;
+}
+
 static void test_sizes_and_validation(void) {
     ergo_ejwf_mxfp4_sizes_t sizes;
     assert(ergo_ejwf_mxfp4_payload_sizes(32, 64, 32, &sizes) == 0);
@@ -99,6 +110,8 @@ static void test_decode_and_crc(void) {
     memset(shared_scale, 127, sizes.b_shared_scale_bytes);
     memset(down_scale, 127, sizes.a_down_t_scale_bytes);
     up_scale[0] = 128; /* First 32-value block is doubled. */
+    assert(ergo_ejwf_mxfp4_crc32(payload, sizes.total_bytes) ==
+           crc32_bitwise_reference(payload, sizes.total_bytes));
 
     ergo_ejwf_mxfp4_view_t view = {0};
     view.header.version = ERGO_EJWF_MXFP4_VERSION;
