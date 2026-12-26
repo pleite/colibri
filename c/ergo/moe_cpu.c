@@ -281,10 +281,10 @@ static int validate_expert(const ergo_moe_shape_t *shape, int layer_id,
         if (header->layer != (uint32_t)layer_id ||
             header->expert_id != expert_id || header->hidden != shape->hidden ||
             header->intermediate != shape->intermediate || header->rank != 512 ||
-            ergo_ejwf_mxfp4_validate_header(header, 1) != 0) return 0;
+            ergo_ejwf_mxfp4_validate_header(header, 0) != 0) return 0;
         if (weights->ejwf_mxfp4_device_cached)
             return view->packed_data == NULL && view->packed_bytes == 0;
-        return ergo_ejwf_mxfp4_validate_view(view) == 0;
+        return ergo_ejwf_mxfp4_validate_view_structure(view) == 0;
     }
     if (weights->format != ERGO_MOE_EXPERT_EJWF) return 0;
 

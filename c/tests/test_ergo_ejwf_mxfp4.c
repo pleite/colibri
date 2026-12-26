@@ -127,10 +127,11 @@ static void test_decode_and_crc(void) {
     view.header.payload_crc_valid = 1;
     view.packed_data = payload;
     view.packed_bytes = sizes.total_bytes;
-    uint32_t payload_crc = ergo_ejwf_mxfp4_crc32(payload, sizes.total_bytes);
-    assert(ergo_ejwf_mxfp4_validate_view_crc_checked(&view, payload_crc) == 0);
-    assert(ergo_ejwf_mxfp4_validate_view_crc_checked(
-        &view, payload_crc ^ 1u) != 0);
+    ergo_ejwf_mxfp4_view_t immutable_view = view;
+    immutable_view.header.payload_crc32 = 0;
+    immutable_view.header.payload_crc_valid = 0;
+    assert(ergo_ejwf_mxfp4_validate_view_structure(&immutable_view) == 0);
+    assert(ergo_ejwf_mxfp4_validate_view(&immutable_view) != 0);
     assert(ergo_ejwf_mxfp4_validate_view(&view) == 0);
     assert(ergo_ejwf_mxfp4_decode_reference(&view, a_up, b_shared, a_down_t) == 0);
 

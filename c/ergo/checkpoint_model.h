@@ -83,13 +83,11 @@ typedef struct {
     uint64_t prefetch_failures;
     uint64_t prefetch_advice_header_failures;
     uint64_t prefetch_advice_cache_check_failures;
-    uint64_t prefetch_advice_crc_unvalidated_headers;
     uint64_t prefetch_advice_unpin_failures;
     uint64_t prefetch_advice_willneed_failures;
     uint64_t prefetch_stage_attempts;
     uint64_t prefetch_stage_calls;
     uint64_t prefetch_stage_cache_hits;
-    uint64_t prefetch_stage_crc_unvalidated_misses;
     uint64_t prefetch_stage_bytes;
     uint64_t prefetch_stage_provider_read_ns;
     uint64_t prefetch_stage_backend_wall_ns;

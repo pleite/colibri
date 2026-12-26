@@ -70,11 +70,6 @@ int ergo_weight_provider_validate_ejwf_mxfp4_package(
            sizeof(provider->mxfp4_layer_sha256));
     memset(provider->mxfp4_layer_file_bytes, 0,
            sizeof(provider->mxfp4_layer_file_bytes));
-    memset(provider->mxfp4_payload_crc32, 0,
-           sizeof(provider->mxfp4_payload_crc32));
-    memset(provider->mxfp4_payload_crc_valid, 0,
-           sizeof(provider->mxfp4_payload_crc_valid));
-
     char manifest_path[4096];
     int path_len = snprintf(manifest_path, sizeof(manifest_path),
         "%s/ergo_ejwf_mxfp4_manifest.json", provider->ejwf_package_path);
@@ -212,10 +207,6 @@ int ergo_weight_provider_get_ejwf_mxfp4_header(
     out_header->intermediate = 4096;
     out_header->rank = 512;
     out_header->payload_bytes = sizes.total_bytes;
-    out_header->payload_crc32 =
-        provider->mxfp4_payload_crc32[layer][expert_id];
-    out_header->payload_crc_valid =
-        provider->mxfp4_payload_crc_valid[layer][expert_id];
     memcpy(out_header->config_sha256, provider->config_sha256, 32);
     memcpy(out_header->index_sha256, provider->index_sha256, 32);
     memcpy(out_header->manifest_sha256, provider->mxfp4_manifest_sha256, 32);
@@ -332,22 +323,10 @@ int ergo_weight_provider_read_ejwf_mxfp4(
     READ_MXFP4_SLICE("A_downT_scale", sizes.a_down_t_scale_bytes);
 #undef READ_MXFP4_SLICE
     if (offset != sizes.total_bytes) { free(payload); return -1; }
-    uint32_t crc32 = ergo_ejwf_mxfp4_crc32(payload, sizes.total_bytes);
-    if (provider->mxfp4_payload_crc_valid[layer][expert_id] &&
-        provider->mxfp4_payload_crc32[layer][expert_id] != crc32) {
-        free(payload);
-        return -1;
-    }
-    provider->mxfp4_payload_crc32[layer][expert_id] = crc32;
-    provider->mxfp4_payload_crc_valid[layer][expert_id] = 1;
-    if (ergo_weight_provider_get_ejwf_mxfp4_header(provider, layer, expert_id,
-            &header) != 0) { free(payload); return -1; }
-    header.payload_crc32 = crc32;
-    header.payload_crc_valid = 1;
     out_view->header = header;
     out_view->packed_data = payload;
     out_view->packed_bytes = sizes.total_bytes;
-    if (ergo_ejwf_mxfp4_validate_view_crc_checked(out_view, crc32) != 0) {
+    if (ergo_ejwf_mxfp4_validate_view_structure(out_view) != 0) {
         memset(out_view, 0, sizeof(*out_view));
         free(payload);
         return -1;

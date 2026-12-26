@@ -775,8 +775,7 @@ static void test_decode_matrix(const uint8_t *packed, const uint8_t *scales,
 }
 
 static void fill_test_mxfp4_view(ergo_ejwf_mxfp4_view_t *view,
-                                 uint8_t payload[2176], uint32_t expert_id,
-                                 uint32_t crc32) {
+                                 uint8_t payload[2176], uint32_t expert_id) {
     constexpr size_t hidden = 32, intermediate = 64, rank = 32;
     constexpr size_t up_packed_bytes = hidden * rank / 2;
     constexpr size_t up_scale_bytes = hidden * rank / 32;
@@ -812,8 +811,6 @@ static void fill_test_mxfp4_view(ergo_ejwf_mxfp4_view_t *view,
     view->header.hidden = hidden;
     view->header.intermediate = intermediate;
     view->header.rank = rank;
-    view->header.payload_crc32 = crc32;
-    view->header.payload_crc_valid = 1;
     view->header.payload_bytes = 2176;
     memset(view->header.manifest_sha256, 0xa5, 32);
     memset(view->header.layer_sha256, (int)(0x40 + expert_id), 32);
@@ -910,8 +907,8 @@ static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
     constexpr size_t cache_bytes = 8192;
     uint8_t payload_a[2176], payload_b[2176];
     ergo_ejwf_mxfp4_view_t view_a, view_b, header_only;
-    fill_test_mxfp4_view(&view_a, payload_a, 7, 0x7a1b2c3du);
-    fill_test_mxfp4_view(&view_b, payload_b, 8, 0x8b2c3d4eu);
+    fill_test_mxfp4_view(&view_a, payload_a, 7);
+    fill_test_mxfp4_view(&view_b, payload_b, 8);
     memcpy(view_a.header.config_sha256, config_sha256, 32);
     memcpy(view_a.header.index_sha256, index_sha256, 32);
     memcpy(view_b.header.config_sha256, config_sha256, 32);
@@ -1001,9 +998,9 @@ static int test_mxfp4_stage_ahead(const uint8_t config_sha256[32],
     constexpr size_t cache_bytes = 16384;
     uint8_t payload_a[2176], payload_b[2176], payload_c[2176];
     ergo_ejwf_mxfp4_view_t view_a, view_b, view_c;
-    fill_test_mxfp4_view(&view_a, payload_a, 17, 0x17171717u);
-    fill_test_mxfp4_view(&view_b, payload_b, 18, 0x18181818u);
-    fill_test_mxfp4_view(&view_c, payload_c, 19, 0x19191919u);
+    fill_test_mxfp4_view(&view_a, payload_a, 17);
+    fill_test_mxfp4_view(&view_b, payload_b, 18);
+    fill_test_mxfp4_view(&view_c, payload_c, 19);
     ergo_ejwf_mxfp4_view_t header_a = view_a, header_b = view_b;
     memcpy(view_a.header.config_sha256, config_sha256, 32);
     memcpy(view_a.header.index_sha256, index_sha256, 32);

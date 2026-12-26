@@ -34,10 +34,6 @@ typedef struct {
     uint8_t mxfp4_source_base_index_sha256[32];
     uint8_t mxfp4_layer_sha256[ERGO_EJWF_MXFP4_LAYERS][32];
     uint64_t mxfp4_layer_file_bytes[ERGO_EJWF_MXFP4_LAYERS];
-    uint32_t mxfp4_payload_crc32[ERGO_EJWF_MXFP4_LAYERS]
-                                  [ERGO_EJWF_MXFP4_EXPERTS];
-    uint8_t mxfp4_payload_crc_valid[ERGO_EJWF_MXFP4_LAYERS]
-                                   [ERGO_EJWF_MXFP4_EXPERTS];
     shards mxfp4_layer_files[ERGO_EJWF_MXFP4_LAYERS];
     uint8_t mxfp4_layer_file_open[ERGO_EJWF_MXFP4_LAYERS];
     int mxfp4_manifest_valid;

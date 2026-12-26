@@ -774,8 +774,7 @@ static int ejwf_mxfp4_device_sizes(
         header->dtype != ERGO_EJWF_MXFP4_DTYPE_E2M1_E8M0 ||
         header->method != ERGO_EJWF_MXFP4_METHOD_RELU2 ||
         header->layer == 0 || header->layer >= 64 || header->expert_id >= 256 ||
-        !header->payload_crc_valid || header->hidden == 0 ||
-        header->intermediate == 0 || header->rank == 0 ||
+        header->hidden == 0 || header->intermediate == 0 || header->rank == 0 ||
         header->hidden % 32 != 0 || header->intermediate % 32 != 0 ||
         header->rank % 32 != 0 ||
         !checked_mul(header->hidden, header->rank, &hidden_rank) ||
@@ -815,10 +814,11 @@ static int make_ejwf_mxfp4_cache_key(
                                  &hidden_rank, &rank_intermediate)) return 0;
     (void)hidden_rank;
     (void)rank_intermediate;
+    /* Package identity is trusted immutable for this process; key by its
+     * static digests and coordinates instead of hashing each payload read. */
     fill_cache_key(cache_key, CACHE_EJWF_MXFP4);
     cache_key->layer_id = (int)header->layer;
     cache_key->expert_id = (int32_t)header->expert_id;
-    cache_key->crc32 = header->payload_crc32;
     cache_key->hidden = header->hidden;
     cache_key->intermediate = header->intermediate;
     cache_key->rank = header->rank;

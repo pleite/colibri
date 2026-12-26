@@ -511,8 +511,7 @@ static int load_expert_impl(void *opaque, int layer_id, uint32_t expert_id,
                 &header) != 0) return -1;
         view.header = header;
         int cached = 0;
-        if (header.payload_crc_valid && backend &&
-            backend->ejwf_mxfp4_factor_cache_pin) {
+        if (backend && backend->ejwf_mxfp4_factor_cache_pin) {
             cached = backend->ejwf_mxfp4_factor_cache_pin(backend->user,
                                                            &header);
             if (cached < 0) return -1;
@@ -733,11 +732,7 @@ static int prefetch_expert(void *opaque, int layer_id, uint32_t expert_id) {
         return 0;
     }
     const ergo_compute_backend_t *backend = checkpoint->compute_backend;
-    /* The manifest has no slice CRC; the provider establishes it on payload read. */
-    if (!header.payload_crc_valid)
-        checkpoint->prefetch_advice_crc_unvalidated_headers++;
-    if (header.payload_crc_valid && backend &&
-        backend->ejwf_mxfp4_factor_cache_pin) {
+    if (backend && backend->ejwf_mxfp4_factor_cache_pin) {
         int cached = backend->ejwf_mxfp4_factor_cache_pin(backend->user,
                                                            &header);
         if (cached < 0) {
@@ -838,29 +833,23 @@ static int stage_expert(void *opaque, int layer_id, uint32_t expert_id) {
         return 0;
     }
 
-    int cached = 0;
-    /* A missing runtime CRC is a cold miss, not a malformed cache key. */
-    if (header.payload_crc_valid) {
-        cached = backend->ejwf_mxfp4_factor_cache_pin(backend->user, &header);
-        if (cached < 0) {
-            checkpoint->prefetch_stage_failures++;
-            checkpoint->prefetch_stage_fail_cache_pin++;
-            return 0;
-        }
-        if (cached == 1) {
-            checkpoint->prefetch_stage_calls++;
-            checkpoint->prefetch_stage_cache_hits++;
-            checkpoint->prefetch_stage_bytes += factor_bytes;
-            checkpoint->layer_prefetch_stage_calls[layer_id]++;
-            checkpoint->layer_prefetch_stage_bytes[layer_id] += factor_bytes;
-            if (factor_bytes > SIZE_MAX - storage->stage_batch_staged_factor_bytes)
-                storage->stage_batch_staged_factor_bytes = SIZE_MAX;
-            else
-                storage->stage_batch_staged_factor_bytes += factor_bytes;
-            return 1;
-        }
-    } else {
-        checkpoint->prefetch_stage_crc_unvalidated_misses++;
+    int cached = backend->ejwf_mxfp4_factor_cache_pin(backend->user, &header);
+    if (cached < 0) {
+        checkpoint->prefetch_stage_failures++;
+        checkpoint->prefetch_stage_fail_cache_pin++;
+        return 0;
+    }
+    if (cached == 1) {
+        checkpoint->prefetch_stage_calls++;
+        checkpoint->prefetch_stage_cache_hits++;
+        checkpoint->prefetch_stage_bytes += factor_bytes;
+        checkpoint->layer_prefetch_stage_calls[layer_id]++;
+        checkpoint->layer_prefetch_stage_bytes[layer_id] += factor_bytes;
+        if (factor_bytes > SIZE_MAX - storage->stage_batch_staged_factor_bytes)
+            storage->stage_batch_staged_factor_bytes = SIZE_MAX;
+        else
+            storage->stage_batch_staged_factor_bytes += factor_bytes;
+        return 1;
     }
 
     view.header = header;
@@ -987,32 +976,28 @@ static int stage_experts(void *opaque, int layer_id,
             continue;
         }
 
-        if (header.payload_crc_valid) {
-            int cached = backend->ejwf_mxfp4_factor_cache_pin(
-                backend->user, &header);
-            if (cached < 0) {
-                checkpoint->prefetch_stage_failures++;
-                checkpoint->prefetch_stage_fail_cache_pin++;
-                continue;
-            }
-            if (cached == 1) {
-                staged[i] = 1;
-                checkpoint->prefetch_stage_calls++;
-                checkpoint->prefetch_stage_cache_hits++;
-                checkpoint->prefetch_stage_bytes += current_factor_bytes;
-                checkpoint->layer_prefetch_stage_calls[layer_id]++;
-                checkpoint->layer_prefetch_stage_bytes[layer_id] +=
+        int cached = backend->ejwf_mxfp4_factor_cache_pin(
+            backend->user, &header);
+        if (cached < 0) {
+            checkpoint->prefetch_stage_failures++;
+            checkpoint->prefetch_stage_fail_cache_pin++;
+            continue;
+        }
+        if (cached == 1) {
+            staged[i] = 1;
+            checkpoint->prefetch_stage_calls++;
+            checkpoint->prefetch_stage_cache_hits++;
+            checkpoint->prefetch_stage_bytes += current_factor_bytes;
+            checkpoint->layer_prefetch_stage_calls[layer_id]++;
+            checkpoint->layer_prefetch_stage_bytes[layer_id] +=
+                current_factor_bytes;
+            if (current_factor_bytes > SIZE_MAX -
+                    storage->stage_batch_staged_factor_bytes)
+                storage->stage_batch_staged_factor_bytes = SIZE_MAX;
+            else
+                storage->stage_batch_staged_factor_bytes +=
                     current_factor_bytes;
-                if (current_factor_bytes > SIZE_MAX -
-                        storage->stage_batch_staged_factor_bytes)
-                    storage->stage_batch_staged_factor_bytes = SIZE_MAX;
-                else
-                    storage->stage_batch_staged_factor_bytes +=
-                        current_factor_bytes;
-                continue;
-            }
-        } else {
-            checkpoint->prefetch_stage_crc_unvalidated_misses++;
+            continue;
         }
 
         ergo_ejwf_mxfp4_view_t view = {0};
