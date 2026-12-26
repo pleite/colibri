@@ -31,12 +31,64 @@ typedef struct {
     uint64_t prefill_end_ns;
     uint64_t layers_seen_mask;
     uint64_t max_position;
+    uint64_t moe_timing_total_samples;
+    uint64_t moe_timing_prefill_samples;
+    uint64_t moe_timing_greedy_samples;
+    ergo_moe_timing_t moe_timing_total;
+    ergo_moe_timing_t moe_timing_prefill;
+    ergo_moe_timing_t moe_timing_greedy;
 } progress_state_t;
 
 static uint64_t monotonic_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void add_moe_timing(ergo_moe_timing_t *dst,
+                           const ergo_moe_timing_t *src) {
+    dst->scratch_alloc_ns += src->scratch_alloc_ns;
+    dst->preprocess_router_ns += src->preprocess_router_ns;
+    dst->prefetch_ns += src->prefetch_ns;
+    dst->stage_ns += src->stage_ns;
+    dst->active_expert_gather_ns += src->active_expert_gather_ns;
+    dst->expert_load_ns += src->expert_load_ns;
+    dst->expert_forward_ns += src->expert_forward_ns;
+    dst->expert_scatter_ns += src->expert_scatter_ns;
+    dst->shared_forward_ns += src->shared_forward_ns;
+    dst->routed_mix_post_norm_ns += src->routed_mix_post_norm_ns;
+    dst->cleanup_ns += src->cleanup_ns;
+    dst->total_ns += src->total_ns;
+}
+
+static int format_moe_timing_json(const ergo_moe_timing_t *timing,
+                                  uint64_t samples, char *buffer,
+                                  size_t capacity) {
+    int n = snprintf(buffer, capacity,
+        "{\"samples\":%llu,\"total_ms\":%.3f,\"scratch_alloc_ms\":%.3f,"
+        "\"preprocess_router_ms\":%.3f,\"prefetch_ms\":%.3f,"
+        "\"stage_ms\":%.3f,\"active_expert_gather_ms\":%.3f,"
+        "\"expert_load_ms\":%.3f,\"expert_forward_wall_ms\":%.3f,"
+        "\"expert_scatter_ms\":%.3f,\"shared_forward_wall_ms\":%.3f,"
+        "\"routed_mix_post_norm_ms\":%.3f,\"cleanup_ms\":%.3f}",
+        (unsigned long long)samples, (double)timing->total_ns / 1e6,
+        (double)timing->scratch_alloc_ns / 1e6,
+        (double)timing->preprocess_router_ns / 1e6,
+        (double)timing->prefetch_ns / 1e6,
+        (double)timing->stage_ns / 1e6,
+        (double)timing->active_expert_gather_ns / 1e6,
+        (double)timing->expert_load_ns / 1e6,
+        (double)timing->expert_forward_ns / 1e6,
+        (double)timing->expert_scatter_ns / 1e6,
+        (double)timing->shared_forward_ns / 1e6,
+        (double)timing->routed_mix_post_norm_ns / 1e6,
+        (double)timing->cleanup_ns / 1e6);
+    return n >= 0 && (size_t)n < capacity;
+}
+
+static int verbose_progress_enabled(void) {
+    const char *value = getenv("ERGO_VERBOSE_PROGRESS");
+    return value && value[0] && strcmp(value, "0") != 0;
 }
 
 static int fresh_path(const char *path) {
@@ -106,12 +158,39 @@ static int layer_progress(void *opaque, size_t layer,
                           const uint64_t *positions, const float *hidden,
                           size_t rows, size_t width,
                           const ergo_moe_trace_t *moe_trace) {
-    (void)moe_trace;
     progress_state_t *state = opaque;
     if (!state || !state->status || !positions || !hidden || rows == 0 ||
         layer >= LAYERS || width != 8192 ||
         rows > UINT64_MAX - state->token_layer_steps) return -1;
     uint64_t position = positions[rows - 1];
+    if (moe_trace) {
+        add_moe_timing(&state->moe_timing_total, &moe_trace->timing);
+        state->moe_timing_total_samples++;
+        int is_prefill = positions[0] < ERGO_TOKEN_FIXTURE_PROMPT_COUNT;
+        ergo_moe_timing_t *phase_timing = is_prefill
+            ? &state->moe_timing_prefill : &state->moe_timing_greedy;
+        add_moe_timing(phase_timing, &moe_trace->timing);
+        if (is_prefill) state->moe_timing_prefill_samples++;
+        else state->moe_timing_greedy_samples++;
+        if (verbose_progress_enabled() &&
+            (rows > 1 || (position % 16u) == 0)) {
+            const ergo_moe_timing_t *t = &moe_trace->timing;
+            fprintf(stderr,
+                "[ergo-moe-timing] layer=%zu position=%llu rows=%zu route_norm_ms=%.3f prefetch_ms=%.3f stage_ms=%.3f active_gather_ms=%.3f load_ms=%.3f expert_forward_wall_ms=%.3f scatter_ms=%.3f shared_wall_ms=%.3f mix_postnorm_ms=%.3f total_ms=%.3f\n",
+                layer, (unsigned long long)position, rows,
+                (double)t->preprocess_router_ns / 1e6,
+                (double)t->prefetch_ns / 1e6,
+                (double)t->stage_ns / 1e6,
+                (double)t->active_expert_gather_ns / 1e6,
+                (double)t->expert_load_ns / 1e6,
+                (double)t->expert_forward_ns / 1e6,
+                (double)t->expert_scatter_ns / 1e6,
+                (double)t->shared_forward_ns / 1e6,
+                (double)t->routed_mix_post_norm_ns / 1e6,
+                (double)t->total_ns / 1e6);
+            fflush(stderr);
+        }
+    }
     state->layers_seen_mask |= UINT64_C(1) << layer;
     if (position > state->max_position) state->max_position = position;
     state->token_layer_steps += rows;
@@ -147,12 +226,28 @@ static int layer_progress(void *opaque, size_t layer,
 static int write_report(const char *path, const char *package_path,
                         const ergo_checkpoint_model_t *checkpoint,
                         const ergo_compute_backend_stats_t *stats,
+                        const progress_state_t *progress,
                         const uint32_t *generated, size_t generated_count,
                         uint64_t total_ns, uint64_t init_ns,
                         uint64_t inference_ns, uint64_t prefill_boundary_ns,
                         uint64_t inference_start_ns, int ended_on_eos) {
     FILE *f = fopen(path, "wx");
     if (!f) return 0;
+    char moe_timing_total_json[1024], moe_timing_prefill_json[1024];
+    char moe_timing_greedy_json[1024];
+    if (!progress ||
+        !format_moe_timing_json(&progress->moe_timing_total,
+            progress->moe_timing_total_samples, moe_timing_total_json,
+            sizeof(moe_timing_total_json)) ||
+        !format_moe_timing_json(&progress->moe_timing_prefill,
+            progress->moe_timing_prefill_samples, moe_timing_prefill_json,
+            sizeof(moe_timing_prefill_json)) ||
+        !format_moe_timing_json(&progress->moe_timing_greedy,
+            progress->moe_timing_greedy_samples, moe_timing_greedy_json,
+            sizeof(moe_timing_greedy_json))) {
+        fclose(f);
+        return 0;
+    }
     char prompt_hex[65], config_hex[65], index_hex[65], manifest_hex[65];
     hash_ids(ergo_token_fixture_prompt,
              ERGO_TOKEN_FIXTURE_PROMPT_COUNT, prompt_hex);
@@ -196,7 +291,8 @@ static int write_report(const char *path, const char *package_path,
         "  \"package_path\":\"%s\",\n"
         "  \"checkpoint_identity\":{\"config_sha256\":\"%s\",\"package_index_sha256\":\"%s\",\"source_base_index_sha256\":\"%s\",\"mxfp4_manifest_sha256\":\"%s\"},\n"
         "  \"timing_ms\":{\"checkpoint_open_and_init\":%.3f,\"greedy_total\":%.3f,\"prefill_to_last_layer_callback\":%.3f,\"decode_and_finalization_approx\":%.3f,\"process_total\":%.3f},\n"
-        "  \"checkpoint_io\":{\"source_bytes_read\":%llu,\"mxfp4_factor_payload_reads\":%llu,\"mxfp4_cache_skips\":%llu,\"static_weight_source_reads\":%llu,\"static_weight_cache_hits\":%llu,\"static_weight_source_bytes\":%llu,\"static_weight_logical_bytes_skipped\":%llu,\"output_weight_bytes_read\":%llu,\"output_projection_passes\":%llu,\"output_head_wall_ns\":%llu,\"output_weight_read_ns\":%llu,\"host_layer_cache_bytes\":%llu,\"expert_norm_cache_bytes\":%llu,\"expert_norm_cache_hits\":%llu,\"expert_norm_cache_misses\":%llu,\"prefetch_willneed_calls\":%llu,\"prefetch_willneed_bytes\":%llu,\"prefetch_cache_skips\":%llu,\"prefetch_failures\":%llu,\"prefetch_advice_header_failures\":%llu,\"prefetch_advice_cache_check_failures\":%llu,\"prefetch_advice_crc_unvalidated_headers\":%llu,\"prefetch_advice_unpin_failures\":%llu,\"prefetch_advice_willneed_failures\":%llu,\"prefetch_gpu_stage_attempts\":%llu,\"prefetch_gpu_stage_calls\":%llu,\"prefetch_gpu_stage_cache_hits\":%llu,\"prefetch_gpu_stage_crc_unvalidated_misses\":%llu,\"prefetch_gpu_stage_factor_bytes\":%llu,\"prefetch_gpu_stage_failures\":%llu,\"prefetch_gpu_stage_unavailable\":%llu,\"prefetch_gpu_stage_fail_metadata\":%llu,\"prefetch_gpu_stage_fail_norm\":%llu,\"prefetch_gpu_stage_fail_cache_pin\":%llu,\"prefetch_gpu_stage_fail_source_read\":%llu,\"prefetch_gpu_stage_fail_gpu\":%llu,\"prefetch_gpu_stage_unpin_failures\":%llu,\"prefetch_gpu_stage_batches\":%llu,\"prefetch_gpu_stage_batches_with_fallback\":%llu,\"prefetch_gpu_stage_partial_batches\":%llu,\"prefetch_gpu_stage_selected_experts\":%llu,\"prefetch_gpu_stage_retained_experts\":%llu,\"prefetch_gpu_stage_fallback_experts\":%llu,\"prefetch_gpu_stage_batch_rollbacks\":%llu,\"prefetch_gpu_stage_max_selected_experts\":%llu,\"prefetch_gpu_stage_max_retained_experts\":%llu,\"prefetch_gpu_stage_max_selected_factor_bytes\":%llu,\"prefetch_gpu_stage_max_retained_factor_bytes\":%llu},\n"
+        "  \"moe_timing_ms\":{\"total\":%s,\"prefill\":%s,\"greedy\":%s},\n"
+        "  \"checkpoint_io\":{\"source_bytes_read\":%llu,\"mxfp4_factor_payload_reads\":%llu,\"mxfp4_cache_skips\":%llu,\"static_weight_source_reads\":%llu,\"static_weight_cache_hits\":%llu,\"static_weight_source_bytes\":%llu,\"static_weight_logical_bytes_skipped\":%llu,\"output_weight_bytes_read\":%llu,\"output_projection_passes\":%llu,\"output_head_wall_ns\":%llu,\"output_weight_read_ns\":%llu,\"host_layer_cache_bytes\":%llu,\"expert_norm_cache_bytes\":%llu,\"expert_norm_cache_hits\":%llu,\"expert_norm_cache_misses\":%llu,\"expert_load_wall_ns\":%llu,\"prefetch_willneed_calls\":%llu,\"prefetch_willneed_bytes\":%llu,\"prefetch_willneed_wall_ns\":%llu,\"prefetch_cache_skips\":%llu,\"prefetch_failures\":%llu,\"prefetch_advice_header_failures\":%llu,\"prefetch_advice_cache_check_failures\":%llu,\"prefetch_advice_crc_unvalidated_headers\":%llu,\"prefetch_advice_unpin_failures\":%llu,\"prefetch_advice_willneed_failures\":%llu,\"prefetch_gpu_stage_attempts\":%llu,\"prefetch_gpu_stage_calls\":%llu,\"prefetch_gpu_stage_cache_hits\":%llu,\"prefetch_gpu_stage_crc_unvalidated_misses\":%llu,\"prefetch_gpu_stage_factor_bytes\":%llu,\"prefetch_gpu_stage_provider_read_ns\":%llu,\"prefetch_gpu_stage_backend_wall_ns\":%llu,\"prefetch_gpu_stage_failures\":%llu,\"prefetch_gpu_stage_unavailable\":%llu,\"prefetch_gpu_stage_fail_metadata\":%llu,\"prefetch_gpu_stage_fail_norm\":%llu,\"prefetch_gpu_stage_fail_cache_pin\":%llu,\"prefetch_gpu_stage_fail_source_read\":%llu,\"prefetch_gpu_stage_fail_gpu\":%llu,\"prefetch_gpu_stage_unpin_failures\":%llu,\"prefetch_gpu_stage_batches\":%llu,\"prefetch_gpu_stage_batches_with_fallback\":%llu,\"prefetch_gpu_stage_partial_batches\":%llu,\"prefetch_gpu_stage_selected_experts\":%llu,\"prefetch_gpu_stage_retained_experts\":%llu,\"prefetch_gpu_stage_fallback_experts\":%llu,\"prefetch_gpu_stage_batch_rollbacks\":%llu,\"prefetch_gpu_stage_max_selected_experts\":%llu,\"prefetch_gpu_stage_max_retained_experts\":%llu,\"prefetch_gpu_stage_max_selected_factor_bytes\":%llu,\"prefetch_gpu_stage_max_retained_factor_bytes\":%llu},\n"
         "  \"gpu_cache\":{\"enabled\":true,\"effective_cap_bytes\":%zu,\"current_bytes\":%zu,\"peak_bytes\":%zu,\"entries\":%zu,\"max_entries\":%zu,\"hip_free_initial_bytes\":%zu,\"hip_free_min_bytes\":%zu,\"hip_reserve_bytes\":%zu,\"device_bytes_current\":%zu,\"scratch_bytes\":%zu,\"transient_bytes_current\":%zu,\"pressure_evictions\":%llu,\"device_free_failures\":%llu,\"accounting_errors\":%llu,\"persistent_cache_bytes\":%zu,\"persistent_cache_entries\":%zu,\"static_weight_persistent_bytes\":%zu,\"static_weight_persistent_entries\":%zu,\"output_head_persistent_bytes\":%zu,\"bf16_hits\":%llu,\"bf16_misses\":%llu,\"bf16_evictions\":%llu,\"bf16_weight_upload_calls\":%llu,\"bf16_weight_upload_bytes\":%llu,\"mxfp4_hits\":%llu,\"mxfp4_misses\":%llu,\"mxfp4_evictions\":%llu,\"mxfp4_factor_upload_calls\":%llu,\"mxfp4_factor_upload_bytes\":%llu,\"mxfp4_decode_launches\":%llu,\"mxfp4_forward_calls\":%llu,\"bf16_linear_calls\":%llu,\"bf16_kernel_launches\":%llu,\"output_head_cache_hits\":%llu,\"output_head_uploads\":%llu,\"mxfp4_reuse_distance_log2\":[%s]},\n"
         "  \"generated_count\":%zu,\n  \"generated_token_ids\":[",
         LAYERS, ERGO_TOKEN_FIXTURE_PROMPT_COUNT, ERGO_PREFILL_CHUNK_ROWS,
@@ -207,6 +303,8 @@ static int write_report(const char *path, const char *package_path,
         manifest_hex, (double)init_ns / 1e6, (double)inference_ns / 1e6,
         (double)prefill_ns / 1e6, (double)decode_ns / 1e6,
         (double)total_ns / 1e6,
+        moe_timing_total_json, moe_timing_prefill_json,
+        moe_timing_greedy_json,
         (unsigned long long)checkpoint->source_bytes_read,
         (unsigned long long)checkpoint->ejwf_mxfp4_payload_reads,
         (unsigned long long)checkpoint->ejwf_mxfp4_payload_cache_skips,
@@ -222,8 +320,10 @@ static int write_report(const char *path, const char *package_path,
         (unsigned long long)checkpoint->expert_norm_cache_bytes,
         (unsigned long long)checkpoint->expert_norm_cache_hits,
         (unsigned long long)checkpoint->expert_norm_cache_misses,
+        (unsigned long long)checkpoint->expert_load_wall_ns,
         (unsigned long long)checkpoint->prefetch_advice_calls,
         (unsigned long long)checkpoint->prefetch_advised_bytes,
+        (unsigned long long)checkpoint->prefetch_advice_wall_ns,
         (unsigned long long)checkpoint->prefetch_cache_skips,
         (unsigned long long)checkpoint->prefetch_failures,
         (unsigned long long)checkpoint->prefetch_advice_header_failures,
@@ -236,6 +336,8 @@ static int write_report(const char *path, const char *package_path,
         (unsigned long long)checkpoint->prefetch_stage_cache_hits,
         (unsigned long long)checkpoint->prefetch_stage_crc_unvalidated_misses,
         (unsigned long long)checkpoint->prefetch_stage_bytes,
+        (unsigned long long)checkpoint->prefetch_stage_provider_read_ns,
+        (unsigned long long)checkpoint->prefetch_stage_backend_wall_ns,
         (unsigned long long)checkpoint->prefetch_stage_failures,
         (unsigned long long)checkpoint->prefetch_stage_unavailable,
         (unsigned long long)checkpoint->prefetch_stage_fail_metadata,
@@ -433,7 +535,7 @@ int main(int argc, char **argv) {
         stats.ejwf_mxfp4_decode_launches == 0 ||
         stats.device_accounting_errors != 0) goto cleanup;
     if (write_status(&progress, "running", "complete", "inference_complete") != 0 ||
-        !write_report(report_path, package_real, &checkpoint, &stats,
+        !write_report(report_path, package_real, &checkpoint, &stats, &progress,
             generated, generated_count, monotonic_ns() - total_start,
             init_ns, inference_ns, progress.prefill_end_ns, inference_start,
             ended_on_eos)) goto cleanup;

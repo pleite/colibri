@@ -643,14 +643,15 @@ static int load_expert(void *opaque, int layer_id, uint32_t expert_id,
     uint64_t start_ns = monotonic_ns();
     int result = load_expert_impl(opaque, layer_id, expert_id, out);
     uint64_t end_ns = monotonic_ns();
+    uint64_t elapsed_ns = end_ns >= start_ns ? end_ns - start_ns : 0;
     if (checkpoint) {
+        checkpoint->expert_load_wall_ns += elapsed_ns;
         checkpoint->expert_load_calls++;
         if (result == 0 && layer_id >= 0 && layer_id < 64 && expert_id < 256) {
             checkpoint->layer_expert_dispatches[layer_id]++;
         }
         if (verbose_progress_enabled() &&
             (checkpoint->expert_load_calls % 32 == 0 || result != 0)) {
-            uint64_t elapsed_ns = end_ns >= start_ns ? end_ns - start_ns : 0;
             uint64_t bytes_read = checkpoint->source_bytes_read - bytes_before;
             fprintf(stderr,
                     "[ergo-progress] expert_provider layer=%d expert=%u loads=%llu bytes_read=%llu wall_ms=%.3f status=%s\n",
@@ -753,9 +754,15 @@ static int prefetch_expert(void *opaque, int layer_id, uint32_t expert_id) {
         }
     }
     size_t advised_bytes = 0;
-    if (ergo_weight_provider_advise_ejwf_mxfp4(&checkpoint->weight_provider,
-            layer_id, (int)expert_id, &advised_bytes) != 0 ||
-        advised_bytes != header.payload_bytes) {
+    uint64_t advice_start_ns = monotonic_ns();
+    int advice_result = ergo_weight_provider_advise_ejwf_mxfp4(
+        &checkpoint->weight_provider, layer_id, (int)expert_id,
+        &advised_bytes);
+    uint64_t advice_end_ns = monotonic_ns();
+    if (advice_end_ns >= advice_start_ns)
+        checkpoint->prefetch_advice_wall_ns +=
+            advice_end_ns - advice_start_ns;
+    if (advice_result != 0 || advised_bytes != header.payload_bytes) {
         checkpoint->prefetch_failures++;
         checkpoint->prefetch_advice_willneed_failures++;
         return 0;
@@ -854,9 +861,15 @@ static int stage_expert(void *opaque, int layer_id, uint32_t expert_id) {
     }
 
     view.header = header;
-    if (ergo_weight_provider_read_ejwf_mxfp4(
-            &checkpoint->weight_provider, layer_id, (int)expert_id,
-            &view, &packed_data) != 0) {
+    uint64_t source_read_start_ns = monotonic_ns();
+    int source_read_result = ergo_weight_provider_read_ejwf_mxfp4(
+        &checkpoint->weight_provider, layer_id, (int)expert_id,
+        &view, &packed_data);
+    uint64_t source_read_end_ns = monotonic_ns();
+    if (source_read_end_ns >= source_read_start_ns)
+        checkpoint->prefetch_stage_provider_read_ns +=
+            source_read_end_ns - source_read_start_ns;
+    if (source_read_result != 0) {
         checkpoint->prefetch_stage_failures++;
         checkpoint->prefetch_stage_fail_source_read++;
         return 0;
@@ -864,7 +877,12 @@ static int stage_expert(void *opaque, int layer_id, uint32_t expert_id) {
     checkpoint->source_bytes_read += (uint64_t)view.packed_bytes;
     checkpoint->ejwf_mxfp4_payload_reads++;
     checkpoint->layer_mxfp4_payload_reads[layer_id]++;
+    uint64_t backend_stage_start_ns = monotonic_ns();
     int staged = backend->ejwf_mxfp4_factor_cache_stage(backend->user, &view);
+    uint64_t backend_stage_end_ns = monotonic_ns();
+    if (backend_stage_end_ns >= backend_stage_start_ns)
+        checkpoint->prefetch_stage_backend_wall_ns +=
+            backend_stage_end_ns - backend_stage_start_ns;
     free(packed_data);
     if (staged != 0) {
         checkpoint->prefetch_stage_failures++;

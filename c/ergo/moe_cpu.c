@@ -1,10 +1,24 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "moe_cpu.h"
 #include "formats/ejwf_factor_cpu.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define ERGO_MOE_EJWF_RANK_MAX 512
+
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t elapsed_ns(uint64_t start, uint64_t end) {
+    return end >= start ? end - start : 0;
+}
 
 
 static int checked_mul(size_t a, size_t b, size_t *out) {
@@ -305,6 +319,8 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
                                  float *output_f32, size_t output_capacity,
                                  ergo_moe_trace_t *trace,
                                  const ergo_compute_backend_t *backend) {
+    int timing_enabled = trace != NULL;
+    uint64_t timing_total_start_ns = 0;
     if (!shape || !layer || !residual_f32 || !load_expert || !release_expert ||
         !output_f32 || rows == 0 || rows > ERGO_MOE_MAX_ROWS ||
         layer->layer_id < 1 || layer->layer_id >= 64 ||
@@ -378,6 +394,10 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
                   (trace->shared_branch_bf16 && trace->shared_branch_capacity < rows_hidden) ||
                   (trace->branch_bf16 && trace->branch_capacity < rows_hidden) ||
                   (trace->post_ffn_normalized_f32 && trace->post_ffn_normalized_capacity < rows_hidden))) return -1;
+    if (timing_enabled) {
+        trace->timing = (ergo_moe_timing_t){0};
+        timing_total_start_ns = monotonic_ns();
+    }
 
     size_t max_intermediate = shape->intermediate > shape->shared_intermediate ?
                               shape->intermediate : shape->shared_intermediate;
@@ -402,6 +422,7 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
 
     int needs_cpu_ejwf = !(backend &&
         (backend->ejwf_factor_forward || backend->ejwf_mxfp4_factor_forward));
+    uint64_t scratch_alloc_start_ns = timing_enabled ? monotonic_ns() : 0;
     uint32_t *route_ids = calloc(route_count, sizeof(uint32_t));
     float *route_weights = malloc(route_weights_bytes);
     uint16_t *route_outputs = malloc(route_outputs_bytes);
@@ -420,14 +441,25 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
         !expert_inputs || !branch || !intermediate || !expert_output ||
         !shared_output || !expert_route_ids || !factor_output ||
         (needs_cpu_ejwf && (!factor_input || !factor_mid || !rank_scratch))) {
+        uint64_t timing_end_ns = timing_enabled ? monotonic_ns() : 0;
+        if (timing_enabled) {
+            trace->timing.scratch_alloc_ns =
+                elapsed_ns(scratch_alloc_start_ns, timing_end_ns);
+            trace->timing.total_ns =
+                elapsed_ns(timing_total_start_ns, timing_end_ns);
+        }
         free(route_ids); free(route_weights); free(route_outputs); free(norm_inputs); free(expert_inputs);
         free(branch); free(intermediate); free(expert_output); free(shared_output); free(expert_route_ids);
         free(factor_input); free(factor_mid); free(factor_output); free(rank_scratch);
         return -1;
     }
+    if (timing_enabled)
+        trace->timing.scratch_alloc_ns =
+            elapsed_ns(scratch_alloc_start_ns, monotonic_ns());
 
     int result = -1;
     uint8_t staged_experts[256] = {0};
+    uint64_t preprocess_start_ns = timing_enabled ? monotonic_ns() : 0;
     if (trace && trace->pre_ffn_residual_f32)
         memcpy(trace->pre_ffn_residual_f32, residual_f32, rows_hidden * sizeof(float));
     for (size_t row = 0; row < rows; ++row)
@@ -460,16 +492,25 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
     if (layer->record_route_selections)
         layer->record_route_selections(provider_user, layer->layer_id,
                                        route_selections, shape->experts);
+    if (timing_enabled)
+        trace->timing.preprocess_router_ns =
+            elapsed_ns(preprocess_start_ns, monotonic_ns());
 
     /* The selected set for these rows is known. Advise all selected experts,
      * then keep each successful stage pinned while failed experts use the
      * normal on-demand path. */
+    uint64_t prefetch_start_ns = timing_enabled ? monotonic_ns() : 0;
     for (uint32_t expert_id = 0; expert_id < shape->experts; ++expert_id)
         if (active_experts[expert_id] && layer->prefetch_expert)
             (void)layer->prefetch_expert(provider_user, layer->layer_id,
                                          expert_id);
+    if (timing_enabled)
+        trace->timing.prefetch_ns = elapsed_ns(prefetch_start_ns, monotonic_ns());
 
-    if (layer->stage_expert && layer->release_staged_expert) {
+    int stage_enabled = layer->stage_expert && layer->release_staged_expert;
+    uint64_t stage_start_ns = timing_enabled && stage_enabled
+        ? monotonic_ns() : 0;
+    if (stage_enabled) {
         size_t staged_count = 0;
         size_t on_demand_count = 0;
         size_t selected_count = 0;
@@ -488,9 +529,13 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
             layer->record_stage_batch(provider_user, layer->layer_id,
                     selected_count, staged_count, on_demand_count, 0);
     }
+    if (timing_enabled && stage_enabled)
+        trace->timing.stage_ns = elapsed_ns(stage_start_ns, monotonic_ns());
 
     for (uint32_t expert_id = 0; expert_id < shape->experts; ++expert_id) {
         size_t active_count = 0;
+        uint64_t gather_start_ns =
+            timing_enabled && active_experts[expert_id] ? monotonic_ns() : 0;
         for (size_t row = 0; row < rows; ++row)
             for (size_t slot = 0; slot < shape->top_k; ++slot) {
                 size_t route_index = row * shape->top_k + slot;
@@ -500,33 +545,65 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
                        norm_inputs + row * shape->hidden, scratch_hidden_bytes);
                 active_count++;
             }
+        if (timing_enabled && active_experts[expert_id])
+            trace->timing.active_expert_gather_ns +=
+                elapsed_ns(gather_start_ns, monotonic_ns());
         if (active_count == 0) continue;
 
         ergo_moe_expert_weights_t expert;
         memset(&expert, 0, sizeof(expert));
-        if (load_expert(provider_user, layer->layer_id, expert_id, &expert) != 0)
+        uint64_t load_start_ns = timing_enabled ? monotonic_ns() : 0;
+        int load_status = load_expert(provider_user, layer->layer_id,
+                                      expert_id, &expert);
+        if (load_status != 0) {
+            if (timing_enabled)
+                trace->timing.expert_load_ns +=
+                    elapsed_ns(load_start_ns, monotonic_ns());
             goto cleanup;
+        }
         if (!validate_expert(shape, layer->layer_id, expert_id, &expert)) {
+            if (timing_enabled)
+                trace->timing.expert_load_ns +=
+                    elapsed_ns(load_start_ns, monotonic_ns());
             release_expert(provider_user, &expert);
             goto cleanup;
         }
-        if (expert_forward_rows(shape, layer->layer_id, backend,
+        if (timing_enabled)
+            trace->timing.expert_load_ns +=
+                elapsed_ns(load_start_ns, monotonic_ns());
+        uint64_t forward_start_ns = timing_enabled ? monotonic_ns() : 0;
+        int forward_status = expert_forward_rows(shape, layer->layer_id, backend,
                 expert_inputs, active_count, &expert, intermediate,
                 expert_output, factor_input, factor_mid, factor_output,
-                rank_scratch) != 0) {
+                rank_scratch);
+        if (timing_enabled)
+            trace->timing.expert_forward_ns +=
+                elapsed_ns(forward_start_ns, monotonic_ns());
+        if (forward_status != 0) {
             release_expert(provider_user, &expert);
             goto cleanup;
         }
+        uint64_t scatter_start_ns = timing_enabled ? monotonic_ns() : 0;
         for (size_t i = 0; i < active_count; ++i)
             memcpy(route_outputs + expert_route_ids[i] * shape->hidden,
                    expert_output + i * shape->hidden, scratch_hidden_bytes);
+        if (timing_enabled)
+            trace->timing.expert_scatter_ns +=
+                elapsed_ns(scatter_start_ns, monotonic_ns());
         release_expert(provider_user, &expert);
     }
     if (trace && trace->expert_outputs_bf16)
         memcpy(trace->expert_outputs_bf16, route_outputs, route_outputs_bytes);
 
-    if (shared_forward_rows(shape, layer->layer_id, backend, layer,
-            norm_inputs, rows, intermediate, shared_output) != 0) goto cleanup;
+    uint64_t shared_start_ns = timing_enabled ? monotonic_ns() : 0;
+    int shared_status = shared_forward_rows(shape, layer->layer_id, backend, layer,
+            norm_inputs, rows, intermediate, shared_output);
+    if (timing_enabled)
+        trace->timing.shared_forward_ns =
+            elapsed_ns(shared_start_ns, monotonic_ns());
+    if (shared_status != 0) goto cleanup;
+
+    uint64_t mix_start_ns = timing_enabled ? monotonic_ns() : 0;
     for (size_t row = 0; row < rows; ++row) {
         const uint16_t *shared_row = shared_output + row * shape->hidden;
         if (trace && trace->shared_branch_bf16)
@@ -565,6 +642,9 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
             if (!isfinite(output_f32[row * shape->hidden + h])) goto cleanup;
         }
     }
+    if (timing_enabled)
+        trace->timing.routed_mix_post_norm_ns =
+            elapsed_ns(mix_start_ns, monotonic_ns());
 
     if (trace) {
         if (trace->expert_ids) memcpy(trace->expert_ids, route_ids, route_ids_bytes);
@@ -574,14 +654,24 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
     result = 0;
 
 cleanup:
-    if (layer->release_staged_expert)
-        for (uint32_t expert_id = 0; expert_id < shape->experts; ++expert_id)
-            if (staged_experts[expert_id])
-                layer->release_staged_expert(provider_user, layer->layer_id,
-                                              expert_id);
-    free(route_ids); free(route_weights); free(route_outputs); free(norm_inputs); free(expert_inputs);
-    free(branch); free(intermediate); free(expert_output); free(shared_output); free(expert_route_ids);
-    free(factor_input); free(factor_mid); free(factor_output); free(rank_scratch);
+    {
+        uint64_t cleanup_start_ns = timing_enabled ? monotonic_ns() : 0;
+        if (layer->release_staged_expert)
+            for (uint32_t expert_id = 0; expert_id < shape->experts; ++expert_id)
+                if (staged_experts[expert_id])
+                    layer->release_staged_expert(provider_user, layer->layer_id,
+                                                  expert_id);
+        free(route_ids); free(route_weights); free(route_outputs); free(norm_inputs); free(expert_inputs);
+        free(branch); free(intermediate); free(expert_output); free(shared_output); free(expert_route_ids);
+        free(factor_input); free(factor_mid); free(factor_output); free(rank_scratch);
+        if (timing_enabled) {
+            uint64_t timing_end_ns = monotonic_ns();
+            trace->timing.cleanup_ns =
+                elapsed_ns(cleanup_start_ns, timing_end_ns);
+            trace->timing.total_ns =
+                elapsed_ns(timing_total_start_ns, timing_end_ns);
+        }
+    }
     return result;
 }
 

@@ -56,6 +56,7 @@ typedef struct {
     uint64_t ejwf_mxfp4_payload_reads;
     uint64_t ejwf_mxfp4_payload_cache_skips;
     uint64_t expert_load_calls;
+    uint64_t expert_load_wall_ns;
     uint64_t output_bytes_read;
     uint64_t output_passes;
     uint64_t output_head_wall_ns;
@@ -77,6 +78,7 @@ typedef struct {
     uint64_t layer_norm_cache_misses[64];
     uint64_t prefetch_advice_calls;
     uint64_t prefetch_advised_bytes;
+    uint64_t prefetch_advice_wall_ns;
     uint64_t prefetch_cache_skips;
     uint64_t prefetch_failures;
     uint64_t prefetch_advice_header_failures;
@@ -89,6 +91,8 @@ typedef struct {
     uint64_t prefetch_stage_cache_hits;
     uint64_t prefetch_stage_crc_unvalidated_misses;
     uint64_t prefetch_stage_bytes;
+    uint64_t prefetch_stage_provider_read_ns;
+    uint64_t prefetch_stage_backend_wall_ns;
     uint64_t prefetch_stage_failures;
     uint64_t prefetch_stage_unavailable;
     uint64_t prefetch_stage_fail_metadata;

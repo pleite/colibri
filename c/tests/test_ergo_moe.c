@@ -15,6 +15,8 @@ typedef struct {
     unsigned loads[E];
     unsigned releases[E];
     unsigned prefetches[E];
+    unsigned stages[E];
+    unsigned stage_releases[E];
     int fail_expert;
 } fixture_provider_t;
 
@@ -59,6 +61,19 @@ typedef struct {
     size_t multirow_calls;
     size_t max_rows;
 } linear_backend_stats_t;
+
+static int record_stage(void *opaque, int layer, uint32_t expert_id) {
+    fixture_provider_t *provider = opaque;
+    if (layer != 1 || expert_id >= E) return -1;
+    provider->stages[expert_id]++;
+    return 1;
+}
+
+static void record_stage_release(void *opaque, int layer, uint32_t expert_id) {
+    fixture_provider_t *provider = opaque;
+    assert(layer == 1 && expert_id < E);
+    provider->stage_releases[expert_id]++;
+}
 
 static int mock_bf16_linear(void *user, const ergo_compute_weight_key_t *key,
                             const uint16_t *input, size_t rows,
@@ -298,7 +313,9 @@ int main(void) {
         .shared_norm_scale_f32 = shared_norm, .shared_norm_elements = H,
         .post_ffn_norm_scale_f32 = post_norm,
         .post_ffn_residual_scale_f32 = post_gate,
-        .prefetch_expert = record_prefetch
+        .prefetch_expert = record_prefetch,
+        .stage_expert = record_stage,
+        .release_staged_expert = record_stage_release
     };
 
     uint32_t ids[ROWS * K], ref_ids[ROWS * K];
@@ -329,13 +346,26 @@ int main(void) {
     assert(ergo_moe_forward(&shape, &layer, residual, ROWS,
             load_expert, release_expert, &provider,
             output, ROWS * H, &trace) == 0);
+    assert(trace.timing.total_ns > 0);
+    assert(trace.timing.preprocess_router_ns > 0);
+    assert(trace.timing.prefetch_ns > 0);
+    assert(trace.timing.stage_ns > 0);
+    assert(trace.timing.active_expert_gather_ns > 0);
+    assert(trace.timing.expert_load_ns > 0);
+    assert(trace.timing.expert_forward_ns > 0);
+    assert(trace.timing.expert_scatter_ns > 0);
+    assert(trace.timing.shared_forward_ns > 0);
+    assert(trace.timing.routed_mix_post_norm_ns > 0);
     unsigned prefetch_total = 0;
     for (size_t expert = 0; expert < E; ++expert) {
         int selected = 0;
         for (size_t route = 0; route < ROWS * K; ++route)
             if (ids[route] == expert) selected = 1;
         assert(provider.prefetches[expert] <= 1);
-        if (provider.prefetches[expert]) assert(selected);
+        assert(provider.stages[expert] <= 1);
+        assert(provider.stage_releases[expert] == provider.stages[expert]);
+        if (provider.prefetches[expert] || provider.stages[expert])
+            assert(selected);
         prefetch_total += provider.prefetches[expert];
     }
     assert(prefetch_total <= 2);

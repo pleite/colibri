@@ -20,6 +20,21 @@ typedef struct {
 } ergo_moe_shape_t;
 
 typedef struct {
+    uint64_t scratch_alloc_ns;
+    uint64_t preprocess_router_ns;
+    uint64_t prefetch_ns;
+    uint64_t stage_ns;
+    uint64_t active_expert_gather_ns;
+    uint64_t expert_load_ns;
+    uint64_t expert_forward_ns;
+    uint64_t expert_scatter_ns;
+    uint64_t shared_forward_ns;
+    uint64_t routed_mix_post_norm_ns;
+    uint64_t cleanup_ns;
+    uint64_t total_ns;
+} ergo_moe_timing_t;
+
+typedef struct {
     int layer_id;
     const float *pre_ffn_norm_scale_f32;       /* [hidden] */
     const uint16_t *router_gate_bf16;          /* [hidden, experts] */
@@ -104,6 +119,7 @@ typedef struct {
     size_t branch_capacity;
     float *post_ffn_normalized_f32; /* optional [rows, hidden], before residual gate */
     size_t post_ffn_normalized_capacity;
+    ergo_moe_timing_t timing;       /* host wall spans; nested GPU calls stay inclusive */
 } ergo_moe_trace_t;
 
 /* Sparse Ergo MLP block from the F32 post-attention residual through pre-FFN
