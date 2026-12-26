@@ -70,15 +70,20 @@ static int validate_scale_bytes(const uint8_t *scale, size_t size) {
     return 0;
 }
 
-int ergo_ejwf_mxfp4_validate_view(const ergo_ejwf_mxfp4_view_t *view) {
+static int validate_view_impl(const ergo_ejwf_mxfp4_view_t *view,
+                              uint32_t computed_payload_crc32,
+                              int crc_already_computed) {
     ergo_ejwf_mxfp4_sizes_t sizes;
     if (!view || ergo_ejwf_mxfp4_validate_header(&view->header, 1) != 0 ||
         !view->packed_data ||
         ergo_ejwf_mxfp4_payload_sizes(view->header.hidden,
             view->header.intermediate, view->header.rank, &sizes) != 0 ||
-        view->packed_bytes != sizes.total_bytes ||
-        view->header.payload_crc32 !=
-            ergo_ejwf_mxfp4_crc32(view->packed_data, view->packed_bytes)) return -1;
+        view->packed_bytes != sizes.total_bytes) return -1;
+
+    if (!crc_already_computed)
+        computed_payload_crc32 =
+            ergo_ejwf_mxfp4_crc32(view->packed_data, view->packed_bytes);
+    if (view->header.payload_crc32 != computed_payload_crc32) return -1;
 
     const uint8_t *p = view->packed_data;
     p += sizes.a_up_packed_bytes;
@@ -87,6 +92,15 @@ int ergo_ejwf_mxfp4_validate_view(const ergo_ejwf_mxfp4_view_t *view) {
     if (validate_scale_bytes(p, sizes.b_shared_scale_bytes) != 0) return -1;
     p += sizes.b_shared_scale_bytes + sizes.a_down_t_packed_bytes;
     return validate_scale_bytes(p, sizes.a_down_t_scale_bytes);
+}
+
+int ergo_ejwf_mxfp4_validate_view_crc_checked(
+    const ergo_ejwf_mxfp4_view_t *view, uint32_t computed_payload_crc32) {
+    return validate_view_impl(view, computed_payload_crc32, 1);
+}
+
+int ergo_ejwf_mxfp4_validate_view(const ergo_ejwf_mxfp4_view_t *view) {
+    return validate_view_impl(view, 0, 0);
 }
 
 static uint16_t f32_to_bf16(float value) {

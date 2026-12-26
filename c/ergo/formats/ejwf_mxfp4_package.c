@@ -347,7 +347,7 @@ int ergo_weight_provider_read_ejwf_mxfp4(
     out_view->header = header;
     out_view->packed_data = payload;
     out_view->packed_bytes = sizes.total_bytes;
-    if (ergo_ejwf_mxfp4_validate_view(out_view) != 0) {
+    if (ergo_ejwf_mxfp4_validate_view_crc_checked(out_view, crc32) != 0) {
         memset(out_view, 0, sizeof(*out_view));
         free(payload);
         return -1;

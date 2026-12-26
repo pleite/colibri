@@ -54,6 +54,10 @@ int ergo_ejwf_mxfp4_payload_sizes(uint32_t hidden, uint32_t intermediate,
 int ergo_ejwf_mxfp4_validate_header(
     const ergo_ejwf_mxfp4_header_t *header, int require_payload_crc);
 int ergo_ejwf_mxfp4_validate_view(const ergo_ejwf_mxfp4_view_t *view);
+/* Validate structure/scales against a CRC already computed over packed_data.
+ * The caller is responsible for supplying that actual payload CRC. */
+int ergo_ejwf_mxfp4_validate_view_crc_checked(
+    const ergo_ejwf_mxfp4_view_t *view, uint32_t computed_payload_crc32);
 uint32_t ergo_ejwf_mxfp4_crc32(const uint8_t *data, size_t size);
 
 /* Test/reference-only decode. Runtime decoding is performed by the HIP path. */

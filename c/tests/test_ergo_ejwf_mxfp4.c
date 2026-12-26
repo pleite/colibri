@@ -68,6 +68,9 @@ static void test_sizes_and_validation(void) {
 }
 
 static void test_decode_and_crc(void) {
+    const uint8_t crc_vector[] = "123456789";
+    assert(ergo_ejwf_mxfp4_crc32(crc_vector, sizeof(crc_vector) - 1) ==
+           0xcbf43926u);
     const uint32_t hidden = 32, intermediate = 64, rank = 32;
     ergo_ejwf_mxfp4_sizes_t sizes;
     assert(ergo_ejwf_mxfp4_payload_sizes(hidden, intermediate, rank, &sizes) == 0);
@@ -111,6 +114,10 @@ static void test_decode_and_crc(void) {
     view.header.payload_crc_valid = 1;
     view.packed_data = payload;
     view.packed_bytes = sizes.total_bytes;
+    uint32_t payload_crc = ergo_ejwf_mxfp4_crc32(payload, sizes.total_bytes);
+    assert(ergo_ejwf_mxfp4_validate_view_crc_checked(&view, payload_crc) == 0);
+    assert(ergo_ejwf_mxfp4_validate_view_crc_checked(
+        &view, payload_crc ^ 1u) != 0);
     assert(ergo_ejwf_mxfp4_validate_view(&view) == 0);
     assert(ergo_ejwf_mxfp4_decode_reference(&view, a_up, b_shared, a_down_t) == 0);
 
