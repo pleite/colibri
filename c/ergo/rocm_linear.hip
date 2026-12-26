@@ -186,6 +186,10 @@ struct ergo_rocm_backend {
     size_t mxfp4_moe_group_route_indices_capacity;
     float *d_mxfp4_moe_group_norm_scales;
     size_t mxfp4_moe_group_norm_scales_capacity;
+    uint32_t *d_mxfp4_moe_group_route_counts;
+    size_t mxfp4_moe_group_route_counts_capacity;
+    const uint16_t **d_mxfp4_moe_group_factor_bases;
+    size_t mxfp4_moe_group_factor_bases_capacity;
     float *d_mxfp4_moe_norm_inverse;
     size_t mxfp4_moe_norm_inverse_capacity;
 #ifdef ERGO_ROCM_TEST_HOOKS
@@ -487,6 +491,121 @@ __global__ static void ejwf_mxfp4_moe_norm_scatter_kernel(
         f32_to_bf16_device((value * inverse[row]) * norm_scale[h]);
 }
 
+__global__ static void ejwf_mxfp4_moe_batched_projection_kernel(
+    const uint16_t *layer_inputs_bf16, float *work,
+    const uint16_t *const *factor_bases,
+    const uint32_t *route_indices, const uint32_t *route_counts,
+    size_t expert_count, size_t max_rows, size_t hidden, size_t top_k,
+    size_t expert_stride, size_t input_offset, size_t output_offset,
+    size_t factor_offset_elements, size_t input_width, size_t output_width,
+    int input_from_layer, int weight_input_major, int relu2) {
+    __shared__ float tile_input[16][16];
+    __shared__ float tile_weights[16][16];
+    const size_t expert = (size_t)blockIdx.z;
+    const size_t row = (size_t)blockIdx.y * 16 + threadIdx.y;
+    const size_t output = (size_t)blockIdx.x * 16 + threadIdx.x;
+    if (expert >= expert_count) return;
+    const size_t active_rows = route_counts[expert];
+    const uint16_t *weights = factor_bases[expert] + factor_offset_elements;
+    float *expert_work = work + expert * expert_stride;
+    const size_t route_base = expert * ERGO_EJWF_MXFP4_MOE_ROWS_MAX;
+    float sum = 0.0f;
+
+    for (size_t k_base = 0; k_base < input_width; k_base += 16) {
+        const size_t input_k = k_base + threadIdx.x;
+        float input_value = 0.0f;
+        if (row < active_rows && input_k < input_width) {
+            if (input_from_layer) {
+                const size_t input_row = route_indices[route_base + row] / top_k;
+                input_value = bf16_to_f32_device(
+                    layer_inputs_bf16[input_row * hidden + input_k]);
+            } else {
+                input_value = expert_work[input_offset + row * input_width + input_k];
+            }
+        }
+        tile_input[threadIdx.y][threadIdx.x] = input_value;
+
+        const size_t lane = (size_t)threadIdx.y * 16 + threadIdx.x;
+        size_t weight_k_local, weight_output_local;
+        if (weight_input_major) {
+            weight_k_local = lane / 16;
+            weight_output_local = lane % 16;
+        } else {
+            weight_k_local = lane % 16;
+            weight_output_local = lane / 16;
+        }
+        const size_t weight_k = k_base + weight_k_local;
+        const size_t weight_output = (size_t)blockIdx.x * 16 +
+                                     weight_output_local;
+        float weight_value = 0.0f;
+        if (weight_k < input_width && weight_output < output_width) {
+            const size_t weight_index = weight_input_major
+                ? weight_k * output_width + weight_output
+                : weight_output * input_width + weight_k;
+            weight_value = bf16_to_f32_device(weights[weight_index]);
+        }
+        tile_weights[weight_k_local][weight_output_local] = weight_value;
+        __syncthreads();
+
+        if (row < active_rows && output < output_width) {
+            size_t tile_count = input_width - k_base;
+            if (tile_count > 16) tile_count = 16;
+            for (size_t k = 0; k < tile_count; ++k)
+                sum += tile_input[threadIdx.y][k] * tile_weights[k][threadIdx.x];
+        }
+        __syncthreads();
+    }
+
+    if (row < active_rows && output < output_width) {
+        if (relu2) sum = sum > 0.0f ? sum * sum : 0.0f;
+        expert_work[output_offset + row * output_width + output] = sum;
+    }
+}
+
+__global__ static void ejwf_mxfp4_moe_batched_norm_inverse_kernel(
+    const float *work, const uint32_t *route_counts, float *inverse,
+    size_t expert_count, size_t max_rows, size_t expert_stride,
+    size_t raw_output_offset, size_t hidden, float epsilon) {
+    const size_t row = (size_t)blockIdx.x;
+    const size_t expert = (size_t)blockIdx.y;
+    if (expert >= expert_count || row >= max_rows || threadIdx.x != 0 ||
+        row >= route_counts[expert]) return;
+    const float *raw = work + expert * expert_stride + raw_output_offset +
+                       row * hidden;
+    float sum_sq = 0.0f;
+    for (size_t h = 0; h < hidden; ++h) {
+        const uint16_t rounded = f32_to_bf16_device(raw[h]);
+        const float value = bf16_to_f32_device(rounded);
+        sum_sq += value * value;
+    }
+    inverse[expert * max_rows + row] =
+        1.0f / sqrtf(sum_sq / (float)hidden + epsilon);
+}
+
+__global__ static void ejwf_mxfp4_moe_batched_norm_scatter_kernel(
+    const float *work, const float *inverse, const float *norm_scales,
+    const uint32_t *route_indices, const uint32_t *route_counts,
+    uint16_t *route_outputs, size_t expert_count, size_t max_rows,
+    size_t expert_stride, size_t raw_output_offset, size_t hidden) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = expert_count * max_rows * hidden;
+    if (idx >= total) return;
+    const size_t expert_row = idx / hidden;
+    const size_t h = idx % hidden;
+    const size_t expert = expert_row / max_rows;
+    const size_t row = expert_row % max_rows;
+    if (row >= route_counts[expert]) return;
+    const size_t route = route_indices[
+        expert * ERGO_EJWF_MXFP4_MOE_ROWS_MAX + row];
+    const float *raw = work + expert * expert_stride + raw_output_offset +
+                       row * hidden;
+    const uint16_t rounded = f32_to_bf16_device(raw[h]);
+    const float value = bf16_to_f32_device(rounded);
+    route_outputs[route * hidden + h] = f32_to_bf16_device(
+        (value * inverse[expert * max_rows + row]) *
+        norm_scales[expert * hidden + h]);
+}
+
 __global__ static void ejwf_mxfp4_moe_route_reduce_kernel(
     const uint16_t *route_outputs, const float *route_weights,
     uint16_t *routed_output, size_t rows, size_t hidden, size_t top_k) {
@@ -694,6 +813,8 @@ static void update_scratch_peak(ergo_rocm_backend_t *backend) {
                      backend->mxfp4_moe_routed_output_capacity +
                      backend->mxfp4_moe_group_route_indices_capacity +
                      backend->mxfp4_moe_group_norm_scales_capacity +
+                     backend->mxfp4_moe_group_route_counts_capacity +
+                     backend->mxfp4_moe_group_factor_bases_capacity +
                      backend->mxfp4_moe_norm_inverse_capacity +
                      backend->output_head_input_capacity +
                      backend->output_head_logits_capacity +
@@ -2429,12 +2550,14 @@ static int backend_ejwf_mxfp4_moe_acquire(
 
 static int backend_ejwf_mxfp4_moe_ensure_work(
     ergo_rocm_backend_t *backend, size_t rows, size_t hidden,
-    size_t intermediate, size_t rank) {
+    size_t intermediate, size_t rank, size_t expert_count) {
     size_t work_per_row, work_elements, work_bytes;
-    if (!checked_mul(rank, 2, &work_per_row) ||
+    if (expert_count == 0 ||
+        !checked_mul(rank, 2, &work_per_row) ||
         !checked_add_size(work_per_row, hidden, &work_per_row) ||
         !checked_add_size(work_per_row, intermediate, &work_per_row) ||
         !checked_mul(rows, work_per_row, &work_elements) ||
+        !checked_mul(work_elements, expert_count, &work_elements) ||
         !checked_mul(work_elements, sizeof(float), &work_bytes)) return -1;
     return ensure_device_buffer(backend, &backend->d_factor_work,
                                 &backend->factor_work_capacity, work_bytes);
@@ -2443,12 +2566,14 @@ static int backend_ejwf_mxfp4_moe_ensure_work(
 static int backend_ejwf_mxfp4_moe_copy_group_metadata(
     ergo_rocm_backend_t *backend,
     const ergo_ejwf_mxfp4_moe_expert_t *experts, size_t count) {
+    uint32_t route_counts[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {};
     for (size_t i = 0; i < count; ++i) {
         size_t index_bytes, norm_bytes;
         if (!checked_mul(experts[i].route_count, sizeof(uint32_t), &index_bytes) ||
             !checked_mul(backend->ejwf_mxfp4_moe_hidden, sizeof(float),
-                        &norm_bytes) ||
-            hipMemcpy(backend->d_mxfp4_moe_group_route_indices +
+                        &norm_bytes)) return -1;
+        route_counts[i] = (uint32_t)experts[i].route_count;
+        if (hipMemcpy(backend->d_mxfp4_moe_group_route_indices +
                           i * ERGO_EJWF_MXFP4_MOE_ROWS_MAX,
                       experts[i].route_indices, index_bytes,
                       hipMemcpyHostToDevice) != hipSuccess ||
@@ -2457,7 +2582,27 @@ static int backend_ejwf_mxfp4_moe_copy_group_metadata(
                       experts[i].norm_scale_f32, norm_bytes,
                       hipMemcpyHostToDevice) != hipSuccess) return -1;
     }
+    size_t counts_bytes;
+    if (!checked_mul(count, sizeof(route_counts[0]), &counts_bytes) ||
+        hipMemcpy(backend->d_mxfp4_moe_group_route_counts, route_counts,
+                  counts_bytes, hipMemcpyHostToDevice) != hipSuccess) return -1;
     return 0;
+}
+
+static int backend_ejwf_mxfp4_moe_copy_factor_bases(
+    ergo_rocm_backend_t *backend, const ejwf_mxfp4_moe_lease_t *leases,
+    size_t count) {
+    const uint16_t *bases[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {};
+    if (!backend || !leases || count == 0 ||
+        count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX) return -1;
+    for (size_t i = 0; i < count; ++i) {
+        if (!leases[i].device_data) return -1;
+        bases[i] = static_cast<const uint16_t *>(leases[i].device_data);
+    }
+    size_t bytes;
+    if (!checked_mul(count, sizeof(bases[0]), &bytes)) return -1;
+    return hipMemcpy(backend->d_mxfp4_moe_group_factor_bases, bases,
+                     bytes, hipMemcpyHostToDevice) == hipSuccess ? 0 : -1;
 }
 
 static int backend_ejwf_mxfp4_moe_launch_expert(
@@ -2550,6 +2695,108 @@ static int backend_ejwf_mxfp4_moe_launch_expert(
     return 0;
 }
 
+static int backend_ejwf_mxfp4_moe_launch_batched_projection(
+    ergo_rocm_backend_t *backend, size_t expert_count, size_t max_rows,
+    size_t top_k, size_t expert_stride, size_t input_offset,
+    size_t output_offset, size_t factor_offset_elements,
+    size_t input_width, size_t output_width, int input_from_layer,
+    int weight_input_major, int relu2) {
+    if (!backend || input_width == 0 || output_width == 0 ||
+        expert_count == 0 ||
+        expert_count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX || max_rows == 0 ||
+        max_rows > ERGO_EJWF_MXFP4_MOE_ROWS_MAX || top_k == 0) return -1;
+    size_t grid_x = (output_width - 1) / 16 + 1;
+    size_t grid_y = (max_rows - 1) / 16 + 1;
+    if (grid_x > UINT_MAX || grid_y > UINT_MAX ||
+        expert_count > UINT_MAX) return -1;
+    hipLaunchKernelGGL(ejwf_mxfp4_moe_batched_projection_kernel,
+        dim3((unsigned int)grid_x, (unsigned int)grid_y,
+             (unsigned int)expert_count), dim3(16, 16), 0, 0,
+        backend->d_factor_input_bf16, backend->d_factor_work,
+        backend->d_mxfp4_moe_group_factor_bases,
+        backend->d_mxfp4_moe_group_route_indices,
+        backend->d_mxfp4_moe_group_route_counts,
+        expert_count, max_rows, backend->ejwf_mxfp4_moe_hidden, top_k,
+        expert_stride, input_offset, output_offset, factor_offset_elements,
+        input_width, output_width, input_from_layer, weight_input_major,
+        relu2);
+    if (hipGetLastError() != hipSuccess) return -1;
+    backend->ejwf_kernel_launches++;
+    return 0;
+}
+
+static int backend_ejwf_mxfp4_moe_launch_group(
+    ergo_rocm_backend_t *backend, size_t expert_count, size_t max_rows,
+    size_t hidden, size_t intermediate, size_t rank, size_t top_k) {
+    size_t hidden_rank, b_shared_offset, work_per_row, expert_stride;
+    size_t up_rank_offset = 0, mid_offset, down_rank_offset, raw_output_offset;
+    size_t norm_elements, norm_blocks;
+    if (!backend || expert_count == 0 ||
+        expert_count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX ||
+        expert_count > UINT_MAX || max_rows == 0 ||
+        max_rows > ERGO_EJWF_MXFP4_MOE_ROWS_MAX || max_rows > UINT_MAX ||
+        hidden == 0 || intermediate == 0 || rank == 0 || top_k == 0 ||
+        !checked_mul(hidden, rank, &hidden_rank) ||
+        !checked_mul(hidden_rank, 2, &b_shared_offset) ||
+        !checked_mul(rank, 2, &work_per_row) ||
+        !checked_add_size(work_per_row, intermediate, &work_per_row) ||
+        !checked_add_size(work_per_row, hidden, &work_per_row) ||
+        !checked_mul(max_rows, work_per_row, &expert_stride) ||
+        !checked_mul(max_rows, rank, &mid_offset) ||
+        !checked_mul(max_rows, intermediate, &down_rank_offset) ||
+        !checked_add_size(down_rank_offset, mid_offset, &down_rank_offset) ||
+        !checked_add_size(down_rank_offset, mid_offset, &raw_output_offset) ||
+        !checked_mul(expert_count, max_rows, &norm_elements) ||
+        !checked_mul(norm_elements, hidden, &norm_elements) ||
+        !checked_add_size(norm_elements, 255, &norm_blocks)) return -1;
+    norm_blocks /= 256;
+    if (norm_blocks > UINT_MAX) return -1;
+
+    if (backend_ejwf_mxfp4_moe_launch_batched_projection(
+            backend, expert_count, max_rows, top_k, expert_stride,
+            0, up_rank_offset, 0, hidden, rank, 1, 1, 0) != 0) return -1;
+#ifdef ERGO_ROCM_TEST_HOOKS
+    if (backend->test_moe_fail_after_enqueue) {
+        backend->test_moe_fail_after_enqueue = 0;
+        return -2;
+    }
+#endif
+    if (backend_ejwf_mxfp4_moe_launch_batched_projection(
+            backend, expert_count, max_rows, top_k, expert_stride,
+            up_rank_offset, mid_offset, b_shared_offset,
+            rank, intermediate, 0, 1, 1) != 0 ||
+        backend_ejwf_mxfp4_moe_launch_batched_projection(
+            backend, expert_count, max_rows, top_k, expert_stride,
+            mid_offset, down_rank_offset, b_shared_offset,
+            intermediate, rank, 0, 0, 0) != 0 ||
+        backend_ejwf_mxfp4_moe_launch_batched_projection(
+            backend, expert_count, max_rows, top_k, expert_stride,
+            down_rank_offset, raw_output_offset, hidden_rank,
+            rank, hidden, 0, 0, 0) != 0) return -1;
+
+    hipLaunchKernelGGL(ejwf_mxfp4_moe_batched_norm_inverse_kernel,
+        dim3((unsigned int)max_rows, (unsigned int)expert_count), dim3(1),
+        0, 0, backend->d_factor_work,
+        backend->d_mxfp4_moe_group_route_counts,
+        backend->d_mxfp4_moe_norm_inverse,
+        expert_count, max_rows, expert_stride, raw_output_offset,
+        hidden, backend->ejwf_mxfp4_moe_rms_norm_eps);
+    if (hipGetLastError() != hipSuccess) return -1;
+    backend->ejwf_kernel_launches++;
+
+    hipLaunchKernelGGL(ejwf_mxfp4_moe_batched_norm_scatter_kernel,
+        dim3((unsigned int)norm_blocks), dim3(256), 0, 0,
+        backend->d_factor_work, backend->d_mxfp4_moe_norm_inverse,
+        backend->d_mxfp4_moe_group_norm_scales,
+        backend->d_mxfp4_moe_group_route_indices,
+        backend->d_mxfp4_moe_group_route_counts,
+        backend->d_mxfp4_moe_route_outputs,
+        expert_count, max_rows, expert_stride, raw_output_offset, hidden);
+    if (hipGetLastError() != hipSuccess) return -1;
+    backend->ejwf_kernel_launches++;
+    return 0;
+}
+
 static int backend_ejwf_mxfp4_moe_begin(
     void *user, const uint16_t *normalized_inputs_bf16,
     size_t rows, size_t hidden, size_t top_k, float rms_norm_eps,
@@ -2558,7 +2805,9 @@ static int backend_ejwf_mxfp4_moe_begin(
     size_t input_elements, input_bytes, route_count, weight_bytes;
     size_t route_output_elements, route_output_bytes;
     size_t routed_bytes, group_index_elements, group_index_bytes;
-    size_t group_norm_elements, group_norm_bytes, norm_inverse_bytes;
+    size_t group_norm_elements, group_norm_bytes, norm_inverse_elements;
+    size_t norm_inverse_bytes, group_route_counts_bytes;
+    size_t group_factor_bases_bytes;
     if (!backend || !normalized_inputs_bf16 || !bf16_rounded_route_weights ||
         backend->ejwf_mxfp4_moe_active || rows == 0 ||
         rows > ERGO_EJWF_MXFP4_MOE_ROWS_MAX || hidden == 0 ||
@@ -2581,7 +2830,14 @@ static int backend_ejwf_mxfp4_moe_begin(
         !checked_mul(hidden, ERGO_EJWF_MXFP4_STAGE_BATCH_MAX,
                      &group_norm_elements) ||
         !checked_mul(group_norm_elements, sizeof(float), &group_norm_bytes) ||
-        !checked_mul(rows, sizeof(float), &norm_inverse_bytes) ||
+        !checked_mul(rows, ERGO_EJWF_MXFP4_STAGE_BATCH_MAX,
+                     &norm_inverse_elements) ||
+        !checked_mul(norm_inverse_elements, sizeof(float),
+                     &norm_inverse_bytes) ||
+        !checked_mul(ERGO_EJWF_MXFP4_STAGE_BATCH_MAX,
+                     sizeof(uint32_t), &group_route_counts_bytes) ||
+        !checked_mul(ERGO_EJWF_MXFP4_STAGE_BATCH_MAX,
+                     sizeof(const uint16_t *), &group_factor_bases_bytes) ||
         hipSetDevice(backend ? backend->device : 0) != hipSuccess) return -1;
     if (ensure_device_buffer(backend, &backend->d_factor_input_bf16,
             &backend->factor_input_capacity, input_bytes) != 0 ||
@@ -2598,6 +2854,12 @@ static int backend_ejwf_mxfp4_moe_begin(
         ensure_device_buffer(backend, &backend->d_mxfp4_moe_group_norm_scales,
             &backend->mxfp4_moe_group_norm_scales_capacity,
             group_norm_bytes) != 0 ||
+        ensure_device_buffer(backend, &backend->d_mxfp4_moe_group_route_counts,
+            &backend->mxfp4_moe_group_route_counts_capacity,
+            group_route_counts_bytes) != 0 ||
+        ensure_device_buffer(backend, &backend->d_mxfp4_moe_group_factor_bases,
+            &backend->mxfp4_moe_group_factor_bases_capacity,
+            group_factor_bases_bytes) != 0 ||
         ensure_device_buffer(backend, &backend->d_mxfp4_moe_norm_inverse,
             &backend->mxfp4_moe_norm_inverse_capacity,
             norm_inverse_bytes) != 0) return 1;
@@ -2627,6 +2889,9 @@ static int backend_ejwf_mxfp4_moe_forward_group(
         expert_count == 0 || expert_count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX ||
         hipSetDevice(backend->device) != hipSuccess) return -1;
     size_t max_rows = 0;
+    int batch_work_ready = 0;
+    uint8_t seen_route_slots[ERGO_EJWF_MXFP4_MOE_ROWS_MAX *
+                              ERGO_EJWF_MXFP4_MOE_TOP_K_MAX] = {0};
     const ergo_ejwf_mxfp4_header_t *first = NULL;
     for (size_t i = 0; i < expert_count; ++i) {
         if (!experts[i].view || !experts[i].norm_scale_f32 ||
@@ -2647,13 +2912,21 @@ static int backend_ejwf_mxfp4_moe_forward_group(
         else if (h->hidden != first->hidden ||
                  h->intermediate != first->intermediate || h->rank != first->rank)
             return -1;
-        for (size_t r = 0; r < experts[i].route_count; ++r)
-            if (experts[i].route_indices[r] >=
-                backend->ejwf_mxfp4_moe_route_count) return -1;
+        for (size_t r = 0; r < experts[i].route_count; ++r) {
+            uint32_t route = experts[i].route_indices[r];
+            if (route >= backend->ejwf_mxfp4_moe_route_count ||
+                route >= sizeof(seen_route_slots) || seen_route_slots[route])
+                return -1;
+            seen_route_slots[route] = 1;
+        }
         if (experts[i].route_count > max_rows) max_rows = experts[i].route_count;
     }
-    if (!first || backend_ejwf_mxfp4_moe_ensure_work(backend, max_rows,
-            first->hidden, first->intermediate, first->rank) != 0) return -1;
+    if (!first) return -1;
+    batch_work_ready = backend_ejwf_mxfp4_moe_ensure_work(backend, max_rows,
+        first->hidden, first->intermediate, first->rank, expert_count) == 0;
+    if (!batch_work_ready && backend_ejwf_mxfp4_moe_ensure_work(backend,
+            max_rows, first->hidden, first->intermediate, first->rank, 1) != 0)
+        return -1;
     if (backend_ejwf_mxfp4_moe_copy_group_metadata(backend, experts,
                                                    expert_count) != 0) return -1;
 
@@ -2669,33 +2942,35 @@ static int backend_ejwf_mxfp4_moe_forward_group(
         acquired++;
     }
     if (full_group) {
-        for (size_t i = 0; i < expert_count; ++i) {
-            if (backend_ejwf_mxfp4_moe_launch_expert(backend, &experts[i], i,
-                    leases[i].device_data) != 0) {
-                (void)hipDeviceSynchronize();
-                for (size_t j = 0; j < acquired; ++j)
-                    (void)backend_ejwf_mxfp4_moe_release_lease(backend,
-                                                               &leases[j]);
-                return -1;
+        int launch_status = 0;
+        if (batch_work_ready) {
+            if (backend_ejwf_mxfp4_moe_copy_factor_bases(
+                    backend, leases, expert_count) != 0) {
+                launch_status = -1;
+            } else {
+                launch_status = backend_ejwf_mxfp4_moe_launch_group(
+                    backend, expert_count, max_rows, first->hidden,
+                    first->intermediate, first->rank,
+                    backend->ejwf_mxfp4_moe_top_k);
             }
-            backend->ejwf_mxfp4_forward_calls++;
+            if (launch_status == 0)
+                backend->ejwf_mxfp4_forward_calls += expert_count;
+        } else {
+            for (size_t i = 0; i < expert_count; ++i) {
+                if (backend_ejwf_mxfp4_moe_launch_expert(backend, &experts[i],
+                        i, leases[i].device_data) != 0) {
+                    launch_status = -1;
+                    break;
+                }
+                backend->ejwf_mxfp4_forward_calls++;
 #ifdef ERGO_ROCM_TEST_HOOKS
-            if (backend->test_moe_fail_after_enqueue) {
-                backend->test_moe_fail_after_enqueue = 0;
-                uint64_t wait_start = host_monotonic_ns();
-                hipError_t sync_status = hipDeviceSynchronize();
-                uint64_t wait_end = host_monotonic_ns();
-                backend->ejwf_mxfp4_moe_group_wait_ns +=
-                    host_elapsed_ns(wait_start, wait_end);
-                backend->ejwf_mxfp4_moe_group_wait_calls++;
-                for (size_t j = 0; j < acquired; ++j)
-                    if (backend_ejwf_mxfp4_moe_release_lease(
-                            backend, &leases[j]) != 0)
-                        sync_status = hipErrorUnknown;
-                (void)sync_status;
-                return -1;
-            }
+                if (backend->test_moe_fail_after_enqueue) {
+                    backend->test_moe_fail_after_enqueue = 0;
+                    launch_status = -1;
+                    break;
+                }
 #endif
+            }
         }
         uint64_t wait_start = host_monotonic_ns();
         hipError_t sync_status = hipDeviceSynchronize();
@@ -2706,7 +2981,7 @@ static int backend_ejwf_mxfp4_moe_forward_group(
         for (size_t i = 0; i < acquired; ++i)
             if (backend_ejwf_mxfp4_moe_release_lease(backend, &leases[i]) != 0)
                 sync_status = hipErrorUnknown;
-        if (sync_status != hipSuccess) return -1;
+        if (launch_status != 0 || sync_status != hipSuccess) return -1;
     } else {
         for (size_t i = 0; i < acquired; ++i)
             (void)backend_ejwf_mxfp4_moe_release_lease(backend, &leases[i]);
@@ -2905,6 +3180,12 @@ extern "C" void ergo_rocm_backend_destroy(ergo_rocm_backend_t *backend) {
     if (backend->d_mxfp4_moe_group_norm_scales)
         (void)free_device_bytes(backend, backend->d_mxfp4_moe_group_norm_scales,
             backend->mxfp4_moe_group_norm_scales_capacity);
+    if (backend->d_mxfp4_moe_group_route_counts)
+        (void)free_device_bytes(backend, backend->d_mxfp4_moe_group_route_counts,
+            backend->mxfp4_moe_group_route_counts_capacity);
+    if (backend->d_mxfp4_moe_group_factor_bases)
+        (void)free_device_bytes(backend, backend->d_mxfp4_moe_group_factor_bases,
+            backend->mxfp4_moe_group_factor_bases_capacity);
     if (backend->d_mxfp4_moe_norm_inverse)
         (void)free_device_bytes(backend, backend->d_mxfp4_moe_norm_inverse,
             backend->mxfp4_moe_norm_inverse_capacity);
@@ -2969,6 +3250,8 @@ extern "C" int ergo_rocm_backend_get_stats(
                      backend->mxfp4_moe_routed_output_capacity +
                      backend->mxfp4_moe_group_route_indices_capacity +
                      backend->mxfp4_moe_group_norm_scales_capacity +
+                     backend->mxfp4_moe_group_route_counts_capacity +
+                     backend->mxfp4_moe_group_factor_bases_capacity +
                      backend->mxfp4_moe_norm_inverse_capacity +
                      backend->output_head_input_capacity +
                      backend->output_head_logits_capacity +

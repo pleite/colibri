@@ -533,9 +533,15 @@ static void resident_mxfp4_cpu_test(void) {
         assert(stats.ejwf_mxfp4_moe_group_calls == 2 &&
                stats.ejwf_mxfp4_moe_group_experts == 14 &&
                stats.ejwf_mxfp4_moe_finish_calls == 1 &&
+               stats.ejwf_mxfp4_forward_calls == 14 &&
+               stats.ejwf_kernel_launches == 13 &&
                stats.current_bytes <= stats.max_bytes &&
                stats.transient_bytes_current == 0 &&
                stats.device_accounting_errors == 0);
+        printf("ROCm resident-MoE batched oracle passed groups=%llu experts=%llu launches=%llu\n",
+               (unsigned long long)stats.ejwf_mxfp4_moe_group_calls,
+               (unsigned long long)stats.ejwf_mxfp4_moe_group_experts,
+               (unsigned long long)stats.ejwf_kernel_launches);
         ergo_rocm_backend_destroy(rocm);
 
         /* One decoded factor fits in the cache. Group preflight must roll back
@@ -561,13 +567,17 @@ static void resident_mxfp4_cpu_test(void) {
         assert(stats.ejwf_mxfp4_moe_group_calls == 2 &&
                stats.ejwf_mxfp4_moe_sync_fallback_experts == 14 &&
                stats.ejwf_mxfp4_moe_group_wait_calls >= 14 &&
+               stats.ejwf_kernel_launches == 85 &&
                stats.current_bytes <= stats.max_bytes &&
                stats.transient_bytes_current == 0 &&
                stats.device_accounting_errors == 0);
+        printf("ROCm resident-MoE pressure fallback passed experts=%llu launches=%llu\n",
+               (unsigned long long)stats.ejwf_mxfp4_moe_sync_fallback_experts,
+               (unsigned long long)stats.ejwf_kernel_launches);
         ergo_rocm_backend_destroy(pressure);
 
-        /* Fail after the first expert's kernels are queued. The callback must
-         * drain work and release cache leases; the MoE caller must then abort
+        /* Fail after the first batched projection kernel is queued. The callback
+         * must drain work and release cache leases; the MoE caller must then abort
          * the transaction, release provider pins, and permit a clean retry. */
         ergo_rocm_backend_t *fault = ergo_rocm_backend_create(
             8u * 131072u, identity, identity);
@@ -590,6 +600,7 @@ static void resident_mxfp4_cpu_test(void) {
         assert(ergo_rocm_backend_get_stats(fault, &stats) == 0);
         assert(stats.ejwf_mxfp4_moe_group_wait_calls == 1 &&
                stats.ejwf_mxfp4_moe_finish_calls == 0 &&
+               stats.ejwf_kernel_launches == 1 &&
                stats.current_bytes <= stats.max_bytes &&
                stats.transient_bytes_current == 0 &&
                stats.device_accounting_errors == 0);
@@ -609,6 +620,8 @@ static void resident_mxfp4_cpu_test(void) {
         assert(ergo_rocm_backend_get_stats(fault, &stats) == 0);
         assert(ergo_rocm_backend_test_mxfp4_moe_abort_calls(fault) == 1 &&
                stats.ejwf_mxfp4_moe_finish_calls == 1 &&
+               stats.ejwf_mxfp4_forward_calls == 14 &&
+               stats.ejwf_kernel_launches == 14 &&
                stats.current_bytes <= stats.max_bytes &&
                stats.transient_bytes_current == 0 &&
                stats.device_accounting_errors == 0);
