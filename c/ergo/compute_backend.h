@@ -84,6 +84,12 @@ typedef struct {
     uint64_t ejwf_mxfp4_factor_upload_bytes;
     uint64_t ejwf_mxfp4_decode_launches;
     uint64_t ejwf_mxfp4_forward_calls;
+    size_t ejwf_mxfp4_mapped_host_stage_capacity_bytes;
+    uint64_t ejwf_mxfp4_mapped_host_stage_batches;
+    uint64_t ejwf_mxfp4_mapped_host_stage_experts;
+    uint64_t ejwf_mxfp4_mapped_host_stage_bytes;
+    uint64_t ejwf_mxfp4_mapped_host_stage_alloc_ns;
+    uint64_t ejwf_mxfp4_mapped_host_stage_fallback_batches;
     uint64_t ejwf_mxfp4_packed_h2d_ns;
     uint64_t ejwf_mxfp4_packed_h2d_calls;
     uint64_t ejwf_mxfp4_packed_h2d_bytes;
@@ -142,6 +148,11 @@ typedef struct {
      * the caller releases it with ejwf_mxfp4_factor_cache_unpin. */
     int (*ejwf_mxfp4_factor_cache_stage)(
         void *user, const ergo_ejwf_mxfp4_view_t *view);
+    /* Reserve a bounded mapped-host payload region for the next synchronous
+     * stage batch. On mapped backends the pointer-table prefix is reserved;
+     * returned payload bytes remain valid until stage_batch returns. */
+    int (*ejwf_mxfp4_factor_cache_stage_buffer)(
+        void *user, size_t payload_bytes, uint8_t **host_payloads);
     /* One bounded microbatch of unique, same-shape views. Each result reports
      * staged, cache hit, or a per-entry failure; successful factors stay pinned.
      * Returns 0 for per-entry outcomes and -1 only before any entry is changed. */

@@ -450,7 +450,14 @@ static int write_report(const char *path, const char *package_path,
                     (unsigned long long)top_counts[rank]);
         fprintf(f, "]}");
     }
-    fprintf(f, "]\n}\n");
+    fprintf(f,
+        "],\n  \"mapped_host_stage\":{\"capacity_bytes\":%zu,\"batches\":%llu,\"experts\":%llu,\"bytes\":%llu,\"alloc_ns\":%llu,\"fallback_batches\":%llu}\n}\n",
+        stats->ejwf_mxfp4_mapped_host_stage_capacity_bytes,
+        (unsigned long long)stats->ejwf_mxfp4_mapped_host_stage_batches,
+        (unsigned long long)stats->ejwf_mxfp4_mapped_host_stage_experts,
+        (unsigned long long)stats->ejwf_mxfp4_mapped_host_stage_bytes,
+        (unsigned long long)stats->ejwf_mxfp4_mapped_host_stage_alloc_ns,
+        (unsigned long long)stats->ejwf_mxfp4_mapped_host_stage_fallback_batches);
     int stream_ok = !ferror(f);
     int close_ok = fclose(f) == 0;
     return stream_ok && close_ok;

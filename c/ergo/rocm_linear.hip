@@ -96,6 +96,12 @@ struct ergo_rocm_backend {
     uint64_t ejwf_mxfp4_hits, ejwf_mxfp4_misses, ejwf_mxfp4_evictions;
     uint64_t ejwf_mxfp4_factor_upload_calls, ejwf_mxfp4_factor_upload_bytes;
     uint64_t ejwf_mxfp4_decode_launches, ejwf_mxfp4_forward_calls;
+    size_t ejwf_mxfp4_mapped_host_stage_capacity_bytes;
+    uint64_t ejwf_mxfp4_mapped_host_stage_batches;
+    uint64_t ejwf_mxfp4_mapped_host_stage_experts;
+    uint64_t ejwf_mxfp4_mapped_host_stage_bytes;
+    uint64_t ejwf_mxfp4_mapped_host_stage_alloc_ns;
+    uint64_t ejwf_mxfp4_mapped_host_stage_fallback_batches;
     uint64_t ejwf_mxfp4_packed_h2d_ns, ejwf_mxfp4_packed_h2d_calls;
     uint64_t ejwf_mxfp4_packed_h2d_bytes;
     uint64_t ejwf_mxfp4_decode_wait_ns, ejwf_mxfp4_decode_wait_calls;
@@ -139,6 +145,10 @@ struct ergo_rocm_backend {
     uint64_t device_accounting_errors;
     uint8_t config_sha256[32];
     uint8_t index_sha256[32];
+    int integrated_gpu;
+    uint8_t *ejwf_mxfp4_mapped_stage_host;
+    void *ejwf_mxfp4_mapped_stage_device;
+    size_t ejwf_mxfp4_mapped_stage_capacity;
     cache_entry_t entries[ERGO_ROCM_CACHE_ENTRIES];
     uint16_t *d_linear_input;
     uint16_t *d_linear_output;
@@ -456,10 +466,11 @@ __global__ static void ejwf_mxfp4_decode_fused_kernel(
     }
 }
 
-/* Decode several same-shape experts with one launch. The packed records are
- * contiguous; decoded targets are independent cache-entry allocations. */
+/* Decode several same-shape experts with one launch. Packed records may be
+ * contiguous in a device staging slab or individually mapped host payloads. */
 __global__ static void ejwf_mxfp4_decode_batch_kernel(
-    const uint8_t *packed_batch, uint16_t *const *decoded_targets,
+    const uint8_t *packed_batch, const uint8_t *const *packed_ptrs,
+    uint16_t *const *decoded_targets,
     size_t packed_bytes, size_t hidden, size_t intermediate, size_t rank,
     size_t batch_count) {
     const size_t hidden_rank = hidden * rank;
@@ -470,7 +481,8 @@ __global__ static void ejwf_mxfp4_decode_batch_kernel(
     if (index >= total) return;
     const size_t expert = index / per_expert;
     const size_t local = index % per_expert;
-    const uint8_t *packed = packed_batch + expert * packed_bytes;
+    const uint8_t *packed = packed_ptrs
+        ? packed_ptrs[expert] : packed_batch + expert * packed_bytes;
     uint16_t *decoded = decoded_targets[expert];
     uint16_t *decoded_up = decoded;
     uint16_t *decoded_down = decoded_up + hidden_rank;
@@ -1761,6 +1773,48 @@ static int backend_ejwf_mxfp4_factor_cache_stage(
     return 0;
 }
 
+static int backend_ejwf_mxfp4_factor_cache_stage_buffer(
+    void *user, size_t payload_bytes, uint8_t **host_payloads) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    size_t pointer_array_bytes = 0, pointer_area_bytes = 0;
+    size_t required_bytes = 0;
+    if (!backend || !host_payloads || !backend->integrated_gpu ||
+        payload_bytes == 0 ||
+        !checked_mul(ERGO_EJWF_MXFP4_STAGE_BATCH_MAX, sizeof(void *),
+                     &pointer_array_bytes) ||
+        !checked_mul(pointer_array_bytes, 2, &pointer_area_bytes) ||
+        !checked_add_size(pointer_area_bytes, payload_bytes, &required_bytes) ||
+        required_bytes > 64u * 1024u * 1024u ||
+        hipSetDevice(backend->device) != hipSuccess) return -1;
+
+    if (backend->ejwf_mxfp4_mapped_stage_capacity < required_bytes) {
+        uint64_t alloc_start_ns = host_monotonic_ns();
+        uint8_t *new_host = NULL;
+        void *new_device = NULL;
+        if (hipHostMalloc((void **)&new_host, required_bytes,
+                          hipHostMallocMapped) != hipSuccess) return -1;
+        if (hipHostGetDevicePointer(&new_device, new_host, 0) != hipSuccess) {
+            (void)hipHostFree(new_host);
+            return -1;
+        }
+        if (backend->ejwf_mxfp4_mapped_stage_host &&
+            hipHostFree(backend->ejwf_mxfp4_mapped_stage_host) != hipSuccess) {
+            (void)hipHostFree(new_host);
+            return -1;
+        }
+        backend->ejwf_mxfp4_mapped_stage_host = new_host;
+        backend->ejwf_mxfp4_mapped_stage_device = new_device;
+        backend->ejwf_mxfp4_mapped_stage_capacity = required_bytes;
+        backend->ejwf_mxfp4_mapped_host_stage_capacity_bytes = required_bytes;
+        backend->ejwf_mxfp4_mapped_host_stage_alloc_ns +=
+            host_elapsed_ns(alloc_start_ns, host_monotonic_ns());
+        (void)sample_device_memory(backend);
+    }
+    *host_payloads = backend->ejwf_mxfp4_mapped_stage_host +
+                     pointer_area_bytes;
+    return 0;
+}
+
 static int backend_ejwf_mxfp4_factor_cache_stage_batch(
     void *user, const ergo_ejwf_mxfp4_view_t *views, size_t count,
     ergo_mxfp4_stage_result_t *results) {
@@ -1863,11 +1917,12 @@ static int backend_ejwf_mxfp4_factor_cache_stage_batch(
 
     if (pending_count == 0) return 0;
     size_t pointer_bytes = 0, packed_total_bytes = 0, staging_bytes = 0;
+    size_t mapped_pointer_array_bytes = 0, mapped_pointer_area_bytes = 0;
     size_t per_expert_elements = 0, total_elements = 0, blocks = 0;
     const unsigned int threads = 256;
     uint8_t *host_staging = NULL;
     void *device_staging = NULL;
-    int stage_ok = 1, launch_in_flight = 0;
+    int stage_ok = 1, launch_in_flight = 0, mapped_batch = 0;
     ergo_mxfp4_stage_result_t batch_failure =
         ERGO_MXFP4_STAGE_FAILED_DEVICE;
     hipError_t copy_status = hipSuccess, launch_status = hipSuccess;
@@ -1878,6 +1933,10 @@ static int backend_ejwf_mxfp4_factor_cache_stage_batch(
     if (!checked_mul(pending_count, sizeof(uint16_t *), &pointer_bytes) ||
         !checked_mul(pending_count, packed_bytes, &packed_total_bytes) ||
         !checked_add_size(pointer_bytes, packed_total_bytes, &staging_bytes) ||
+        !checked_mul(ERGO_EJWF_MXFP4_STAGE_BATCH_MAX,
+                     sizeof(uint16_t *), &mapped_pointer_array_bytes) ||
+        !checked_mul(mapped_pointer_array_bytes, 2,
+                     &mapped_pointer_area_bytes) ||
         !checked_mul(hidden_rank, 2, &per_expert_elements) ||
         !checked_add_size(per_expert_elements, rank_intermediate,
                           &per_expert_elements) ||
@@ -1893,50 +1952,102 @@ static int backend_ejwf_mxfp4_factor_cache_stage_batch(
             batch_failure = ERGO_MXFP4_STAGE_FAILED_INVALID;
         }
     }
-    if (stage_ok) {
-        host_staging = (uint8_t *)malloc(staging_bytes);
-        if (!host_staging) stage_ok = 0;
-    }
-    if (stage_ok) {
-        memcpy(host_staging, target_ptrs, pointer_bytes);
-        uint8_t *packed_destination = host_staging + pointer_bytes;
-        for (size_t i = 0; i < pending_count; ++i)
-            memcpy(packed_destination + i * packed_bytes,
-                   views[pending_indices[i]].packed_data, packed_bytes);
-        if (make_device_room(backend, staging_bytes, NULL) < 0) {
-            stage_ok = 0;
-            batch_failure = ERGO_MXFP4_STAGE_FAILED_CACHE;
-        } else if (allocate_transient_device(backend, &device_staging,
-                                             staging_bytes) != 0) {
-            stage_ok = 0;
-            batch_failure = ERGO_MXFP4_STAGE_FAILED_DEVICE;
+    /* On an integrated GPU, the provider may fill a bounded pinned/mapped
+     * payload slab directly. The batch kernel then reads its mapped alias;
+     * unsupported devices or buffers retain the explicit H2D fallback. */
+    if (stage_ok && backend->integrated_gpu &&
+        backend->ejwf_mxfp4_mapped_stage_host &&
+        backend->ejwf_mxfp4_mapped_stage_device && pending_count == count) {
+        const uintptr_t host_base =
+            (uintptr_t)backend->ejwf_mxfp4_mapped_stage_host;
+        const uintptr_t first_payload =
+            (uintptr_t)views[pending_indices[0]].packed_data;
+        size_t mapped_end = 0;
+        if (backend->ejwf_mxfp4_mapped_stage_capacity >=
+                mapped_pointer_area_bytes &&
+            first_payload >= host_base + mapped_pointer_area_bytes &&
+            checked_add_size((size_t)(first_payload - host_base),
+                             packed_total_bytes, &mapped_end) &&
+            mapped_end <= backend->ejwf_mxfp4_mapped_stage_capacity) {
+            mapped_batch = 1;
+            for (size_t i = 0; i < pending_count; ++i) {
+                const size_t offset =
+                    (size_t)((uintptr_t)views[pending_indices[i]].packed_data -
+                             host_base);
+                if (pending_indices[i] != i ||
+                    offset != (size_t)(first_payload - host_base) +
+                              i * packed_bytes) {
+                    mapped_batch = 0;
+                    break;
+                }
+            }
         }
     }
-    if (stage_ok) {
-        copy_start_ns = host_monotonic_ns();
-        copy_status = hipMemcpy(device_staging, host_staging, staging_bytes,
-                                hipMemcpyHostToDevice);
-        copy_end_ns = host_monotonic_ns();
-        if (copy_status != hipSuccess) {
-            stage_ok = 0;
-        } else {
-            backend->ejwf_mxfp4_packed_h2d_ns +=
-                host_elapsed_ns(copy_start_ns, copy_end_ns);
-            backend->ejwf_mxfp4_packed_h2d_calls++;
-            backend->ejwf_mxfp4_packed_h2d_bytes += packed_total_bytes;
-            backend->ejwf_mxfp4_factor_upload_calls += pending_count;
-            backend->ejwf_mxfp4_factor_upload_bytes += packed_total_bytes;
+    if (stage_ok && mapped_batch) {
+        uint16_t **host_targets =
+            (uint16_t **)backend->ejwf_mxfp4_mapped_stage_host;
+        const uint8_t **host_packed_ptrs = (const uint8_t **)(
+            backend->ejwf_mxfp4_mapped_stage_host +
+            mapped_pointer_array_bytes);
+        for (size_t i = 0; i < pending_count; ++i) {
+            const uintptr_t payload_offset =
+                (uintptr_t)views[pending_indices[i]].packed_data -
+                (uintptr_t)backend->ejwf_mxfp4_mapped_stage_host;
+            host_targets[i] = target_ptrs[i];
+            host_packed_ptrs[i] = (const uint8_t *)
+                backend->ejwf_mxfp4_mapped_stage_device + payload_offset;
+        }
+        device_staging = backend->ejwf_mxfp4_mapped_stage_device;
+    } else if (stage_ok) {
+        backend->ejwf_mxfp4_mapped_host_stage_fallback_batches++;
+        host_staging = (uint8_t *)malloc(staging_bytes);
+        if (!host_staging) stage_ok = 0;
+        if (stage_ok) {
+            memcpy(host_staging, target_ptrs, pointer_bytes);
+            uint8_t *packed_destination = host_staging + pointer_bytes;
+            for (size_t i = 0; i < pending_count; ++i)
+                memcpy(packed_destination + i * packed_bytes,
+                       views[pending_indices[i]].packed_data, packed_bytes);
+            if (make_device_room(backend, staging_bytes, NULL) < 0) {
+                stage_ok = 0;
+                batch_failure = ERGO_MXFP4_STAGE_FAILED_CACHE;
+            } else if (allocate_transient_device(backend, &device_staging,
+                                                 staging_bytes) != 0) {
+                stage_ok = 0;
+                batch_failure = ERGO_MXFP4_STAGE_FAILED_DEVICE;
+            }
+        }
+        if (stage_ok) {
+            copy_start_ns = host_monotonic_ns();
+            copy_status = hipMemcpy(device_staging, host_staging,
+                                    staging_bytes, hipMemcpyHostToDevice);
+            copy_end_ns = host_monotonic_ns();
+            if (copy_status != hipSuccess) {
+                stage_ok = 0;
+            } else {
+                backend->ejwf_mxfp4_packed_h2d_ns +=
+                    host_elapsed_ns(copy_start_ns, copy_end_ns);
+                backend->ejwf_mxfp4_packed_h2d_calls++;
+                backend->ejwf_mxfp4_packed_h2d_bytes += packed_total_bytes;
+                backend->ejwf_mxfp4_factor_upload_calls += pending_count;
+                backend->ejwf_mxfp4_factor_upload_bytes += packed_total_bytes;
+            }
         }
     }
     if (stage_ok) {
         const uint16_t *const *device_targets =
             (const uint16_t *const *)device_staging;
-        const uint8_t *device_packed =
+        const uint8_t *const *device_packed_ptrs = mapped_batch
+            ? (const uint8_t *const *)((const uint8_t *)device_staging +
+                                      mapped_pointer_array_bytes)
+            : NULL;
+        const uint8_t *device_packed = mapped_batch ? NULL :
             (const uint8_t *)device_staging + pointer_bytes;
         hipLaunchKernelGGL(ejwf_mxfp4_decode_batch_kernel,
             dim3((unsigned int)blocks), dim3(threads), 0, 0,
-            device_packed, (uint16_t *const *)device_targets, packed_bytes,
-            hidden, intermediate, rank, pending_count);
+            device_packed, device_packed_ptrs,
+            (uint16_t *const *)device_targets, packed_bytes, hidden,
+            intermediate, rank, pending_count);
         launch_status = hipGetLastError();
         if (launch_status != hipSuccess) {
             stage_ok = 0;
@@ -1953,6 +2064,13 @@ static int backend_ejwf_mxfp4_factor_cache_stage_batch(
                 backend->ejwf_mxfp4_decode_wait_ns +=
                     host_elapsed_ns(wait_start_ns, wait_end_ns);
                 backend->ejwf_mxfp4_decode_wait_calls++;
+                if (mapped_batch) {
+                    backend->ejwf_mxfp4_mapped_host_stage_batches++;
+                    backend->ejwf_mxfp4_mapped_host_stage_experts +=
+                        pending_count;
+                    backend->ejwf_mxfp4_mapped_host_stage_bytes +=
+                        packed_total_bytes;
+                }
                 for (size_t i = 0; i < pending_count; ++i) {
                     pending_entries[i]->ready = 1;
                     results[pending_indices[i]] = ERGO_MXFP4_STAGE_STAGED;
@@ -1961,7 +2079,7 @@ static int backend_ejwf_mxfp4_factor_cache_stage_batch(
         }
     }
     if (launch_in_flight) (void)hipDeviceSynchronize();
-    if (device_staging)
+    if (device_staging && !mapped_batch)
         (void)free_transient_device(backend, device_staging, staging_bytes);
     free(host_staging);
     if (!stage_ok) {
@@ -2161,6 +2279,10 @@ extern "C" ergo_rocm_backend_t *ergo_rocm_backend_create(
         free(backend);
         return NULL;
     }
+    int integrated_gpu = 0;
+    if (hipDeviceGetAttribute(&integrated_gpu, hipDeviceAttributeIntegrated,
+                              backend->device) == hipSuccess)
+        backend->integrated_gpu = integrated_gpu != 0;
     backend->gpu_memory_initial_free_bytes = backend->gpu_memory_free_bytes;
     backend->gpu_memory_reserve_bytes = backend->gpu_memory_initial_free_bytes -
         percent_of(backend->gpu_memory_initial_free_bytes,
@@ -2178,6 +2300,8 @@ extern "C" void ergo_rocm_backend_destroy(ergo_rocm_backend_t *backend) {
     if (!backend) return;
     if (hipSetDevice(backend->device) != hipSuccess) {
         fprintf(stderr, "[ergo-rocm] cleanup could not select device %d\n", backend->device);
+        if (backend->ejwf_mxfp4_mapped_stage_host)
+            (void)hipHostFree(backend->ejwf_mxfp4_mapped_stage_host);
         free(backend);
         return;
     }
@@ -2217,6 +2341,9 @@ extern "C" void ergo_rocm_backend_destroy(ergo_rocm_backend_t *backend) {
     if (backend->d_output_head_targets && free_device_bytes(backend,
             backend->d_output_head_targets, backend->output_head_targets_capacity) != 0)
         fprintf(stderr, "[ergo-rocm] cleanup failed to free output-head target scratch\n");
+    if (backend->ejwf_mxfp4_mapped_stage_host &&
+        hipHostFree(backend->ejwf_mxfp4_mapped_stage_host) != hipSuccess)
+        fprintf(stderr, "[ergo-rocm] cleanup failed to free mapped MXFP4 staging buffer\n");
     free(backend);
 }
 
@@ -2232,6 +2359,9 @@ extern "C" ergo_compute_backend_t ergo_rocm_backend_interface(
         api.ejwf_mxfp4_factor_cache_pin = backend_ejwf_mxfp4_cache_pin;
         api.ejwf_mxfp4_factor_cache_unpin = backend_ejwf_mxfp4_cache_unpin;
         api.ejwf_mxfp4_factor_cache_stage = backend_ejwf_mxfp4_factor_cache_stage;
+        if (backend->integrated_gpu)
+            api.ejwf_mxfp4_factor_cache_stage_buffer =
+                backend_ejwf_mxfp4_factor_cache_stage_buffer;
         api.ejwf_mxfp4_factor_cache_stage_batch =
             backend_ejwf_mxfp4_factor_cache_stage_batch;
         api.bf16_linear = backend_bf16_linear;
@@ -2292,6 +2422,18 @@ extern "C" int ergo_rocm_backend_get_stats(
             backend->ejwf_mxfp4_factor_upload_bytes,
         .ejwf_mxfp4_decode_launches = backend->ejwf_mxfp4_decode_launches,
         .ejwf_mxfp4_forward_calls = backend->ejwf_mxfp4_forward_calls,
+        .ejwf_mxfp4_mapped_host_stage_capacity_bytes =
+            backend->ejwf_mxfp4_mapped_host_stage_capacity_bytes,
+        .ejwf_mxfp4_mapped_host_stage_batches =
+            backend->ejwf_mxfp4_mapped_host_stage_batches,
+        .ejwf_mxfp4_mapped_host_stage_experts =
+            backend->ejwf_mxfp4_mapped_host_stage_experts,
+        .ejwf_mxfp4_mapped_host_stage_bytes =
+            backend->ejwf_mxfp4_mapped_host_stage_bytes,
+        .ejwf_mxfp4_mapped_host_stage_alloc_ns =
+            backend->ejwf_mxfp4_mapped_host_stage_alloc_ns,
+        .ejwf_mxfp4_mapped_host_stage_fallback_batches =
+            backend->ejwf_mxfp4_mapped_host_stage_fallback_batches,
         .ejwf_mxfp4_packed_h2d_ns = backend->ejwf_mxfp4_packed_h2d_ns,
         .ejwf_mxfp4_packed_h2d_calls = backend->ejwf_mxfp4_packed_h2d_calls,
         .ejwf_mxfp4_packed_h2d_bytes = backend->ejwf_mxfp4_packed_h2d_bytes,

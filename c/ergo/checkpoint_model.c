@@ -918,13 +918,18 @@ static int stage_experts(void *opaque, int layer_id,
         return 0;
     }
 
+    ergo_ejwf_mxfp4_header_t miss_headers[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
+    size_t miss_factor_bytes[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
+    size_t miss_source_index[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
     ergo_ejwf_mxfp4_view_t views[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
-    uint8_t *packed_data[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
-    size_t factor_bytes[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
-    size_t source_index[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
+    uint8_t *owned_payloads[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
+    size_t staged_factor_bytes[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
+    size_t staged_source_index[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
     ergo_mxfp4_stage_result_t results[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
     char norm_key_name[128];
     size_t miss_count = 0;
+    size_t reference_packed_bytes = 0;
+    int same_packed_shape = 1;
 
     for (size_t i = 0; i < count; ++i) {
         uint32_t expert_id = expert_ids[i];
@@ -941,6 +946,7 @@ static int stage_experts(void *opaque, int layer_id,
         }
 
         ergo_ejwf_mxfp4_header_t header;
+        ergo_ejwf_mxfp4_sizes_t payload_sizes;
         size_t hidden_rank = 0, rank_intermediate = 0;
         size_t current_factor_bytes = 0, rank_bytes = 0;
         if (expert_id >= ERGO_EXPERTS ||
@@ -953,7 +959,9 @@ static int stage_experts(void *opaque, int layer_id,
             !checked_mul(hidden_rank, 2 * sizeof(uint16_t),
                          &current_factor_bytes) ||
             !checked_mul(rank_intermediate, sizeof(uint16_t), &rank_bytes) ||
-            current_factor_bytes > SIZE_MAX - rank_bytes) {
+            current_factor_bytes > SIZE_MAX - rank_bytes ||
+            ergo_ejwf_mxfp4_payload_sizes(header.hidden,
+                header.intermediate, header.rank, &payload_sizes) != 0) {
             checkpoint->prefetch_stage_failures++;
             checkpoint->prefetch_stage_fail_metadata++;
             continue;
@@ -999,13 +1007,45 @@ static int stage_experts(void *opaque, int layer_id,
                     current_factor_bytes;
             continue;
         }
+        if (miss_count == 0)
+            reference_packed_bytes = payload_sizes.total_bytes;
+        else if (reference_packed_bytes != payload_sizes.total_bytes)
+            same_packed_shape = 0;
+        miss_headers[miss_count] = header;
+        miss_factor_bytes[miss_count] = current_factor_bytes;
+        miss_source_index[miss_count] = i;
+        miss_count++;
+    }
 
+    if (miss_count == 0) return 0;
+    uint8_t *mapped_payloads = NULL;
+    size_t mapped_payload_bytes = 0;
+    int use_mapped_host = same_packed_shape &&
+        checked_mul(miss_count, reference_packed_bytes,
+                    &mapped_payload_bytes) &&
+        backend->ejwf_mxfp4_factor_cache_stage_buffer &&
+        backend->ejwf_mxfp4_factor_cache_stage_buffer(
+            backend->user, mapped_payload_bytes, &mapped_payloads) == 0 &&
+        mapped_payloads;
+
+    size_t loaded_count = 0;
+    for (size_t i = 0; i < miss_count; ++i) {
         ergo_ejwf_mxfp4_view_t view = {0};
         uint8_t *data = NULL;
         uint64_t read_start_ns = monotonic_ns();
-        int read_status = ergo_weight_provider_read_ejwf_mxfp4(
-            &checkpoint->weight_provider, layer_id, (int)expert_id,
-            &view, &data);
+        int read_status;
+        if (use_mapped_host) {
+            uint8_t *slot = mapped_payloads +
+                loaded_count * reference_packed_bytes;
+            read_status = ergo_weight_provider_read_ejwf_mxfp4_into(
+                &checkpoint->weight_provider, layer_id,
+                (int)miss_headers[i].expert_id, slot,
+                reference_packed_bytes, &view);
+        } else {
+            read_status = ergo_weight_provider_read_ejwf_mxfp4(
+                &checkpoint->weight_provider, layer_id,
+                (int)miss_headers[i].expert_id, &view, &data);
+        }
         uint64_t read_end_ns = monotonic_ns();
         if (read_end_ns >= read_start_ns)
             checkpoint->prefetch_stage_provider_read_ns +=
@@ -1019,40 +1059,42 @@ static int stage_experts(void *opaque, int layer_id,
         checkpoint->source_bytes_read += (uint64_t)view.packed_bytes;
         checkpoint->ejwf_mxfp4_payload_reads++;
         checkpoint->layer_mxfp4_payload_reads[layer_id]++;
-        views[miss_count] = view;
-        packed_data[miss_count] = data;
-        factor_bytes[miss_count] = current_factor_bytes;
-        source_index[miss_count] = i;
-        miss_count++;
+        views[loaded_count] = view;
+        owned_payloads[loaded_count] = data;
+        staged_factor_bytes[loaded_count] = miss_factor_bytes[i];
+        staged_source_index[loaded_count] = miss_source_index[i];
+        loaded_count++;
     }
 
-    if (miss_count == 0) return 0;
+    if (loaded_count == 0) return 0;
     uint64_t backend_start_ns = monotonic_ns();
     int batch_status = backend->ejwf_mxfp4_factor_cache_stage_batch(
-        backend->user, views, miss_count, results);
+        backend->user, views, loaded_count, results);
     uint64_t backend_end_ns = monotonic_ns();
     if (backend_end_ns >= backend_start_ns)
         checkpoint->prefetch_stage_backend_wall_ns +=
             backend_end_ns - backend_start_ns;
-    for (size_t j = 0; j < miss_count; ++j) {
-        free(packed_data[j]);
+    for (size_t j = 0; j < loaded_count; ++j) {
+        free(owned_payloads[j]);
         ergo_mxfp4_stage_result_t stage_result = batch_status == 0
             ? results[j] : ERGO_MXFP4_STAGE_FAILED_DEVICE;
-        size_t i = source_index[j];
+        size_t i = staged_source_index[j];
         if (stage_result == ERGO_MXFP4_STAGE_STAGED ||
             stage_result == ERGO_MXFP4_STAGE_CACHE_HIT) {
             staged[i] = 1;
             checkpoint->prefetch_stage_calls++;
             if (stage_result == ERGO_MXFP4_STAGE_CACHE_HIT)
                 checkpoint->prefetch_stage_cache_hits++;
-            checkpoint->prefetch_stage_bytes += factor_bytes[j];
+            checkpoint->prefetch_stage_bytes += staged_factor_bytes[j];
             checkpoint->layer_prefetch_stage_calls[layer_id]++;
-            checkpoint->layer_prefetch_stage_bytes[layer_id] += factor_bytes[j];
-            if (factor_bytes[j] > SIZE_MAX -
+            checkpoint->layer_prefetch_stage_bytes[layer_id] +=
+                staged_factor_bytes[j];
+            if (staged_factor_bytes[j] > SIZE_MAX -
                     storage->stage_batch_staged_factor_bytes)
                 storage->stage_batch_staged_factor_bytes = SIZE_MAX;
             else
-                storage->stage_batch_staged_factor_bytes += factor_bytes[j];
+                storage->stage_batch_staged_factor_bytes +=
+                    staged_factor_bytes[j];
         } else {
             checkpoint->prefetch_stage_failures++;
             if (stage_result == ERGO_MXFP4_STAGE_FAILED_CACHE)

@@ -75,6 +75,12 @@ int ergo_weight_provider_validate_ejwf_mxfp4_package(
 int ergo_weight_provider_get_ejwf_mxfp4_header(
     const ergo_weight_provider_t *provider, int layer, int expert_id,
     ergo_ejwf_mxfp4_header_t *out_header);
+/* Read into caller-owned storage; on success out_view->packed_data points into
+ * out_packed_data, which must remain valid through the synchronous stage call. */
+int ergo_weight_provider_read_ejwf_mxfp4_into(
+    ergo_weight_provider_t *provider, int layer, int expert_id,
+    uint8_t *out_packed_data, size_t packed_capacity,
+    ergo_ejwf_mxfp4_view_t *out_view);
 int ergo_weight_provider_read_ejwf_mxfp4(
     ergo_weight_provider_t *provider, int layer, int expert_id,
     ergo_ejwf_mxfp4_view_t *out_view, uint8_t **out_packed_data);

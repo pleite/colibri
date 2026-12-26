@@ -287,6 +287,66 @@ int ergo_weight_provider_advise_ejwf_mxfp4(
     return 0;
 }
 
+static int read_ejwf_mxfp4_payload_into(
+    ergo_weight_provider_t *provider, int layer, int expert_id,
+    const ergo_ejwf_mxfp4_header_t *header,
+    const ergo_ejwf_mxfp4_sizes_t *sizes, uint8_t *payload,
+    size_t capacity, ergo_ejwf_mxfp4_view_t *out_view) {
+    if (!provider || !header || !sizes || !payload || !out_view ||
+        capacity < sizes->total_bytes) return -1;
+    memset(out_view, 0, sizeof(*out_view));
+    shards *file = NULL;
+    if (get_mxfp4_layer_file(provider, layer, &file) != 0) return -1;
+    static const char *const names[6] = {
+        "A_up_mxfp4", "A_up_scale", "B_shared_mxfp4", "B_shared_scale",
+        "A_downT_mxfp4", "A_downT_scale"
+    };
+    const size_t slice_sizes[6] = {
+        sizes->a_up_packed_bytes, sizes->a_up_scale_bytes,
+        sizes->b_shared_packed_bytes, sizes->b_shared_scale_bytes,
+        sizes->a_down_t_packed_bytes, sizes->a_down_t_scale_bytes
+    };
+    size_t offset = 0;
+    for (size_t i = 0; i < 6; ++i) {
+        size_t bytes = 0;
+        if (offset > sizes->total_bytes ||
+            slice_sizes[i] > sizes->total_bytes - offset ||
+            st_read_axis0_slice_raw(file, names[i], expert_id, 256,
+                payload + offset, slice_sizes[i], &bytes, 1) != 0 ||
+            bytes != slice_sizes[i]) {
+            memset(out_view, 0, sizeof(*out_view));
+            return -1;
+        }
+        offset += bytes;
+    }
+    if (offset != sizes->total_bytes) return -1;
+    out_view->header = *header;
+    out_view->packed_data = payload;
+    out_view->packed_bytes = sizes->total_bytes;
+    if (ergo_ejwf_mxfp4_validate_view_structure(out_view) != 0) {
+        memset(out_view, 0, sizeof(*out_view));
+        return -1;
+    }
+    return 0;
+}
+
+int ergo_weight_provider_read_ejwf_mxfp4_into(
+    ergo_weight_provider_t *provider, int layer, int expert_id,
+    uint8_t *out_packed_data, size_t packed_capacity,
+    ergo_ejwf_mxfp4_view_t *out_view) {
+    if (!provider || !out_view || !out_packed_data) return -1;
+    memset(out_view, 0, sizeof(*out_view));
+    ergo_ejwf_mxfp4_header_t header;
+    ergo_ejwf_mxfp4_sizes_t sizes;
+    if (ergo_weight_provider_get_ejwf_mxfp4_header(provider, layer, expert_id,
+            &header) != 0 ||
+        ergo_ejwf_mxfp4_payload_sizes(header.hidden, header.intermediate,
+            header.rank, &sizes) != 0 || packed_capacity < sizes.total_bytes)
+        return -1;
+    return read_ejwf_mxfp4_payload_into(provider, layer, expert_id,
+        &header, &sizes, out_packed_data, packed_capacity, out_view);
+}
+
 int ergo_weight_provider_read_ejwf_mxfp4(
     ergo_weight_provider_t *provider, int layer, int expert_id,
     ergo_ejwf_mxfp4_view_t *out_view, uint8_t **out_packed_data) {
@@ -299,35 +359,10 @@ int ergo_weight_provider_read_ejwf_mxfp4(
             &header) != 0 ||
         ergo_ejwf_mxfp4_payload_sizes(header.hidden, header.intermediate,
             header.rank, &sizes) != 0) return -1;
-
-    shards *file = NULL;
-    if (get_mxfp4_layer_file(provider, layer, &file) != 0) return -1;
     uint8_t *payload = (uint8_t *)malloc(sizes.total_bytes);
     if (!payload) return -1;
-    size_t offset = 0, bytes = 0;
-#define READ_MXFP4_SLICE(name, amount) \
-    do { \
-        if (st_read_axis0_slice_raw(file, (name), expert_id, 256, \
-                payload + offset, (amount), &bytes, 1) != 0 || \
-            bytes != (amount)) { \
-            free(payload); \
-            return -1; \
-        } \
-        offset += bytes; \
-    } while (0)
-    READ_MXFP4_SLICE("A_up_mxfp4", sizes.a_up_packed_bytes);
-    READ_MXFP4_SLICE("A_up_scale", sizes.a_up_scale_bytes);
-    READ_MXFP4_SLICE("B_shared_mxfp4", sizes.b_shared_packed_bytes);
-    READ_MXFP4_SLICE("B_shared_scale", sizes.b_shared_scale_bytes);
-    READ_MXFP4_SLICE("A_downT_mxfp4", sizes.a_down_t_packed_bytes);
-    READ_MXFP4_SLICE("A_downT_scale", sizes.a_down_t_scale_bytes);
-#undef READ_MXFP4_SLICE
-    if (offset != sizes.total_bytes) { free(payload); return -1; }
-    out_view->header = header;
-    out_view->packed_data = payload;
-    out_view->packed_bytes = sizes.total_bytes;
-    if (ergo_ejwf_mxfp4_validate_view_structure(out_view) != 0) {
-        memset(out_view, 0, sizeof(*out_view));
+    if (read_ejwf_mxfp4_payload_into(provider, layer, expert_id,
+            &header, &sizes, payload, sizes.total_bytes, out_view) != 0) {
         free(payload);
         return -1;
     }
