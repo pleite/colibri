@@ -42,7 +42,7 @@ The model is grouped-query causal self-attention: fused QKV projection size `(64
 2. Project fused QKV, reshape into 64 Q heads and 8 K/V heads of width 128.
 3. Apply per-head-dimension RMSNorm to Q and K.
 4. Apply rotary embeddings to Q/K only for sliding-attention blocks. Full-attention blocks do not receive position embeddings.
-5. Update the correct per-layer KV state, apply causal full/sliding mask, scaled dot-product attention (`head_dim**-0.5`), and `wo`.
+5. Update the correct per-layer KV state using cache positions, apply the causal full/sliding mask, scaled dot-product attention (`head_dim**-0.5`), and `wo`. Keep cache positions/order separate from RoPE `position_ids`; padded rows may have repeated position IDs even though cache positions remain ordered.
 6. Apply `post_attention_norm`; combine branch and residual using the learned elementwise `post_attention_residual.scale` gate:
 
    `branch_gate = sigmoid(w)`
@@ -60,7 +60,7 @@ The model is grouped-query causal self-attention: fused QKV projection size `(64
 5. Independently compute the always-active shared path `shared_down(relu2(x @ shared_up))`, followed by its RMSNorm; add it to the routed sum.
 6. Apply `post_feedforward_layernorm` (checkpoint key `post_ffn_norm.weight`), then the learned `post_ffn_residual.scale` gate using the same formula as the attention branch.
 
-The expert matrices use the Ergo forward's `X @ W` order: `up_proj[e]` is `[input=8192, output=4096]`, `down_proj[e]` is `[input=4096, output=8192]`. Do not infer this from the `nn.Linear` naming convention; verify the exact tensor header and forward expression.
+The expert matrices use the Ergo forward's `X @ W` order: `up_proj[e]` is `[input=8192, output=4096]`, `down_proj[e]` is `[input=4096, output=8192]`. The checkpoint's `gate_kernel`, `shared_up_proj`, and `shared_down_proj` are also input-first; Transformers v5.25.0's checkpoint conversion mapping explicitly transposes them when loading into ordinary `nn.Linear` modules. A direct checkpoint reader should therefore compute `X @ W` for these raw input-first tensors, while ordinary attention and dense-MLP `nn.Linear` weights remain stored output-first. Evidence: [Transformers PR #51575, Ergo checkpoint conversion mapping](https://github.com/huggingface/transformers/pull/51575/files). Do not infer axes from square shapes or `nn.Linear` names; use the conversion mapping and forward expression.
 
 The full model applies the final RMSNorm and an untied LM head (`tie_word_embeddings=false`). Router logits and LM logits are produced with FP32 accumulation by the reference `ErgoLinearWithFP32Output` path. Preserve the reference's float handling for gates, norms, router bias, and logits even though most matrix payloads are BF16.
 

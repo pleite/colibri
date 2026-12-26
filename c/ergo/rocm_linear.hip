@@ -1,0 +1,1968 @@
+#include "rocm_linear.h"
+
+#include <hip/hip_runtime.h>
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ERGO_ROCM_CACHE_ENTRIES 4096
+#define ERGO_ROCM_CACHE_BUCKETS 8192
+#define ERGO_ROCM_CACHE_BUDGET_PERCENT 80
+#define ERGO_ROCM_CACHE_HIT_DECAY_INTERVAL 8192
+#define ERGO_ROCM_OUTPUT_UPLOAD_ROWS 1024
+#define ERGO_ROCM_OUTPUT_BATCH_ROWS 16
+
+typedef enum { CACHE_BF16 = 1, CACHE_EJWF = 2, CACHE_EJWF_MXFP4 = 3 } cache_kind_t;
+
+typedef struct {
+    uint32_t top1_id;
+    float top1_logit;
+    float target_logit;
+    float logsumexp;
+    uint8_t target_valid;
+    uint8_t valid;
+} output_logits_result_t;
+
+typedef struct {
+    int kind;
+    int layer_id;
+    int32_t expert_id;
+    int tensor_id;
+    int layout;
+    size_t input_width;
+    size_t output_width;
+    uint32_t crc32;
+    uint32_t hidden;
+    uint32_t intermediate;
+    uint32_t rank;
+    uint8_t config_sha256[32];
+    uint8_t index_sha256[32];
+    uint8_t manifest_sha256[32];
+    uint8_t artifact_sha256[32];
+} cache_key_t;
+
+typedef struct {
+    int valid;
+    int ready;
+    size_t bytes;
+    void *device_data;
+    cache_key_t key;
+    int32_t hash_next;
+    int32_t lru_prev;
+    int32_t lru_next;
+    int32_t free_next;
+    uint32_t pin_count;
+    uint32_t hit_score;
+    uint8_t persistent;
+} cache_entry_t;
+
+struct ergo_rocm_backend {
+    int device;
+    size_t max_cache_bytes;
+    size_t current_cache_bytes;
+    size_t peak_cache_bytes;
+    size_t cache_entries;
+    size_t persistent_cache_bytes;
+    size_t persistent_cache_entries;
+    size_t entry_limit;
+    uint64_t cache_accesses;
+    int32_t free_head;
+    int32_t lru_head;
+    int32_t lru_tail;
+    int32_t hash_heads[ERGO_ROCM_CACHE_BUCKETS];
+    size_t device_bytes_current;
+    size_t device_bytes_peak;
+    size_t scratch_bytes_peak;
+    size_t transient_bytes_current;
+    uint64_t bf16_hits, bf16_misses, bf16_evictions;
+    uint64_t ejwf_hits, ejwf_misses, ejwf_evictions;
+    uint64_t ejwf_mxfp4_hits, ejwf_mxfp4_misses, ejwf_mxfp4_evictions;
+    uint64_t ejwf_mxfp4_factor_upload_calls, ejwf_mxfp4_factor_upload_bytes;
+    uint64_t ejwf_mxfp4_decode_launches, ejwf_mxfp4_forward_calls;
+    uint64_t ejwf_factor_upload_calls;
+    uint64_t ejwf_factor_upload_bytes;
+    uint64_t ejwf_input_upload_bytes;
+    uint64_t output_head_cache_hits;
+    uint64_t output_head_uploads;
+    uint64_t output_head_upload_bytes;
+    cache_entry_t *output_head_persistent_entry;
+    uint64_t bf16_linear_calls;
+    uint64_t bf16_kernel_launches;
+    uint64_t bf16_input_upload_bytes;
+    uint64_t bf16_output_download_bytes;
+    uint64_t bf16_weight_upload_calls;
+    uint64_t bf16_weight_upload_bytes;
+    uint64_t ejwf_forward_calls;
+    uint64_t ejwf_kernel_launches;
+    uint64_t output_head_gemm_launches;
+    uint64_t output_head_reduce_launches;
+    uint64_t output_head_input_upload_bytes;
+    uint64_t output_head_result_download_bytes;
+    size_t transient_bytes_peak;
+    uint64_t transient_uploads;
+    size_t gpu_memory_total_bytes;
+    size_t gpu_memory_free_bytes;
+    size_t gpu_memory_initial_free_bytes;
+    size_t gpu_memory_min_free_bytes;
+    size_t gpu_memory_reserve_bytes;
+    uint64_t memory_pressure_evictions;
+    uint64_t device_free_failures;
+    uint64_t device_accounting_errors;
+    uint8_t config_sha256[32];
+    uint8_t index_sha256[32];
+    cache_entry_t entries[ERGO_ROCM_CACHE_ENTRIES];
+    uint16_t *d_linear_input;
+    uint16_t *d_linear_output;
+    size_t linear_input_capacity;
+    size_t linear_output_capacity;
+    uint16_t *d_factor_input_bf16;
+    size_t factor_input_capacity;
+    float *d_factor_work;
+    size_t factor_work_capacity;
+    float *d_output_head_input;
+    size_t output_head_input_capacity;
+    float *d_output_head_logits;
+    size_t output_head_logits_capacity;
+    output_logits_result_t *d_output_head_results;
+    size_t output_head_results_capacity;
+    int64_t *d_output_head_targets;
+    size_t output_head_targets_capacity;
+};
+
+__device__ static float bf16_to_f32_device(uint16_t value) {
+    union { uint32_t u; float f; } cvt;
+    cvt.u = (uint32_t)value << 16;
+    return cvt.f;
+}
+
+__device__ static uint16_t f32_to_bf16_device(float value) {
+    union { uint32_t u; float f; } cvt;
+    cvt.f = value;
+    cvt.u += 0x7fffu + ((cvt.u >> 16) & 1u);
+    return (uint16_t)(cvt.u >> 16);
+}
+
+__global__ static void bf16_linear_kernel(const uint16_t *input,
+                                          const uint16_t *weights,
+                                          uint16_t *output,
+                                          size_t rows,
+                                          size_t input_width,
+                                          size_t output_width,
+                                          int weight_layout) {
+    __shared__ float tile_input[16][16];
+    __shared__ float tile_weights[16][16];
+    const size_t row = (size_t)blockIdx.y * 16 + threadIdx.y;
+    const size_t out = (size_t)blockIdx.x * 16 + threadIdx.x;
+    const size_t lane = (size_t)threadIdx.y * 16 + threadIdx.x;
+    float sum = 0.0f;
+    for (size_t k_base = 0; k_base < input_width; k_base += 16) {
+        const size_t input_row = (size_t)blockIdx.y * 16 + lane / 16;
+        const size_t input_k = k_base + lane % 16;
+        tile_input[lane / 16][lane % 16] =
+            input_row < rows && input_k < input_width
+                ? bf16_to_f32_device(input[input_row * input_width + input_k])
+                : 0.0f;
+
+        size_t weight_k_local, weight_out_local;
+        if (weight_layout == ERGO_COMPUTE_WEIGHT_OUTPUT_MAJOR) {
+            weight_k_local = lane % 16;
+            weight_out_local = lane / 16;
+        } else {
+            weight_k_local = lane / 16;
+            weight_out_local = lane % 16;
+        }
+        const size_t weight_k = k_base + weight_k_local;
+        const size_t weight_out = (size_t)blockIdx.x * 16 + weight_out_local;
+        size_t weight_index = 0;
+        if (weight_k < input_width && weight_out < output_width) {
+            weight_index = weight_layout == ERGO_COMPUTE_WEIGHT_OUTPUT_MAJOR
+                ? weight_out * input_width + weight_k
+                : weight_k * output_width + weight_out;
+            tile_weights[weight_k_local][weight_out_local] =
+                bf16_to_f32_device(weights[weight_index]);
+        } else {
+            tile_weights[weight_k_local][weight_out_local] = 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < 16; ++k)
+            sum += tile_input[threadIdx.y][k] * tile_weights[k][threadIdx.x];
+        __syncthreads();
+    }
+    if (row < rows && out < output_width)
+        output[row * output_width + out] = f32_to_bf16_device(sum);
+}
+
+__global__ static void output_head_gemm_kernel(
+    const float *input, const uint16_t *weights, float *logits,
+    size_t rows, size_t hidden, size_t vocab) {
+    __shared__ float tile_input[16][16];
+    __shared__ float tile_weights[16][16];
+    const size_t row = (size_t)blockIdx.y * 16 + threadIdx.y;
+    const size_t token = (size_t)blockIdx.x * 16 + threadIdx.x;
+    const size_t lane = (size_t)threadIdx.y * 16 + threadIdx.x;
+    float sum = 0.0f;
+    for (size_t k_base = 0; k_base < hidden; k_base += 16) {
+        const size_t input_row = (size_t)blockIdx.y * 16 + lane / 16;
+        const size_t input_k = k_base + lane % 16;
+        tile_input[lane / 16][lane % 16] =
+            input_row < rows && input_k < hidden
+                ? input[input_row * hidden + input_k] : 0.0f;
+        const size_t weight_k_local = lane % 16;
+        const size_t weight_token_local = lane / 16;
+        const size_t weight_k = k_base + weight_k_local;
+        const size_t weight_token = (size_t)blockIdx.x * 16 + weight_token_local;
+        tile_weights[weight_k_local][weight_token_local] =
+            weight_k < hidden && weight_token < vocab
+                ? bf16_to_f32_device(weights[weight_token * hidden + weight_k])
+                : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (int k = 0; k < 16; ++k)
+            sum += tile_input[threadIdx.y][k] * tile_weights[k][threadIdx.x];
+        __syncthreads();
+    }
+    if (row < rows && token < vocab) logits[row * vocab + token] = sum;
+}
+
+__global__ static void output_head_reduce_kernel(
+    const float *logits, size_t rows, size_t vocab, const int64_t *targets,
+    output_logits_result_t *results) {
+    __shared__ float lane_max[256];
+    __shared__ uint32_t lane_id[256];
+    __shared__ double lane_sum[256];
+    __shared__ int lane_finite[256];
+    const size_t row = (size_t)blockIdx.x;
+    const unsigned int lane = threadIdx.x;
+    if (row >= rows) return;
+    if (lane == 0) {
+        results[row].target_logit = 0.0f;
+        results[row].target_valid = 0;
+        results[row].valid = 0;
+    }
+    __syncthreads();
+    float local_max = -INFINITY;
+    uint32_t local_id = UINT_MAX;
+    int finite_values = 1;
+    int64_t target = targets ? targets[row] : -1;
+    for (size_t token = lane; token < vocab; token += blockDim.x) {
+        float value = logits[row * vocab + token];
+        if (!isfinite(value)) {
+            finite_values = 0;
+            continue;
+        }
+        if (value > local_max || (value == local_max && token < local_id)) {
+            local_max = value;
+            local_id = (uint32_t)token;
+        }
+        if (target >= 0 && token == (size_t)target) {
+            results[row].target_logit = value;
+            results[row].target_valid = 1;
+        }
+    }
+    lane_max[lane] = local_max;
+    lane_id[lane] = local_id;
+    lane_finite[lane] = finite_values;
+    __syncthreads();
+    for (unsigned int step = 128; step > 0; step >>= 1) {
+        if (lane < step) {
+            float other = lane_max[lane + step];
+            uint32_t other_id = lane_id[lane + step];
+            if (other > lane_max[lane] ||
+                (other == lane_max[lane] && other_id < lane_id[lane])) {
+                lane_max[lane] = other;
+                lane_id[lane] = other_id;
+            }
+            lane_finite[lane] &= lane_finite[lane + step];
+        }
+        __syncthreads();
+    }
+    if (!lane_finite[0] || lane_id[0] == UINT_MAX) {
+        if (lane == 0) results[row].valid = 0;
+        return;
+    }
+    const float maximum = lane_max[0];
+    double local_sum = 0.0;
+    for (size_t token = lane; token < vocab; token += blockDim.x)
+        local_sum += exp((double)logits[row * vocab + token] - (double)maximum);
+    lane_sum[lane] = local_sum;
+    __syncthreads();
+    for (unsigned int step = 128; step > 0; step >>= 1) {
+        if (lane < step) lane_sum[lane] += lane_sum[lane + step];
+        __syncthreads();
+    }
+    if (lane == 0) {
+        results[row].top1_id = lane_id[0];
+        results[row].top1_logit = maximum;
+        results[row].logsumexp = (float)((double)maximum + log(lane_sum[0]));
+        results[row].valid = isfinite(results[row].logsumexp) && lane_sum[0] > 0.0;
+    }
+}
+
+__global__ static void ejwf_up_rank_kernel(const uint16_t *input_bf16,
+                                           const uint16_t *a_up,
+                                           float *rank_values,
+                                           size_t rows, size_t hidden,
+                                           size_t rank) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t count = rows * rank;
+    if (idx >= count) return;
+    const size_t row = idx / rank;
+    const size_t k = idx % rank;
+    float sum = 0.0f;
+    for (size_t h = 0; h < hidden; ++h)
+        sum += bf16_to_f32_device(input_bf16[row * hidden + h]) *
+               bf16_to_f32_device(a_up[h * rank + k]);
+    rank_values[idx] = sum;
+}
+
+__global__ static void ejwf_up_expand_relu2_kernel(const float *rank_values,
+                                                   const uint16_t *b_shared,
+                                                   float *mid,
+                                                   size_t rows, size_t rank,
+                                                   size_t intermediate) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t count = rows * intermediate;
+    if (idx >= count) return;
+    const size_t row = idx / intermediate;
+    const size_t i = idx % intermediate;
+    float sum = 0.0f;
+    for (size_t k = 0; k < rank; ++k)
+        sum += rank_values[row * rank + k] *
+               bf16_to_f32_device(b_shared[k * intermediate + i]);
+    mid[idx] = sum > 0.0f ? sum * sum : 0.0f;
+}
+
+__global__ static void ejwf_down_rank_kernel(const float *mid,
+                                             const uint16_t *b_shared,
+                                             float *rank_values,
+                                             size_t rows, size_t rank,
+                                             size_t intermediate) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t count = rows * rank;
+    if (idx >= count) return;
+    const size_t row = idx / rank;
+    const size_t k = idx % rank;
+    float sum = 0.0f;
+    for (size_t i = 0; i < intermediate; ++i)
+        sum += mid[row * intermediate + i] *
+               bf16_to_f32_device(b_shared[k * intermediate + i]);
+    rank_values[idx] = sum;
+}
+
+__global__ static void ejwf_down_expand_kernel(const float *rank_values,
+                                               const uint16_t *a_down_t,
+                                               float *output,
+                                               size_t rows, size_t hidden,
+                                               size_t rank) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t count = rows * hidden;
+    if (idx >= count) return;
+    const size_t row = idx / hidden;
+    const size_t h = idx % hidden;
+    float sum = 0.0f;
+    for (size_t k = 0; k < rank; ++k)
+        sum += rank_values[row * rank + k] *
+               bf16_to_f32_device(a_down_t[h * rank + k]);
+    output[idx] = sum;
+}
+
+__device__ static float mxfp4_e2m1_value(uint8_t code) {
+    const float magnitude[8] = {0.0f, 0.5f, 1.0f, 1.5f,
+                                2.0f, 3.0f, 4.0f, 6.0f};
+    float value = magnitude[code & 7u];
+    return (code & 8u) ? -value : value;
+}
+
+/* Decode low-nibble-first E2M1 values with one E8M0 scale per 32 columns.
+ * transpose=1 writes a row-major transpose (A_downT: [rank,hidden] to
+ * runtime A_downT: [hidden,rank]). */
+__global__ static void ejwf_mxfp4_decode_kernel(
+    const uint8_t *packed, const uint8_t *scales, uint16_t *output,
+    size_t rows, size_t columns, int transpose) {
+    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t count = rows * columns;
+    if (index >= count) return;
+    const size_t row = index / columns;
+    const size_t column = index % columns;
+    const uint8_t packed_byte = packed[row * (columns / 2) + column / 2];
+    const uint8_t code = (uint8_t)((packed_byte >> ((column & 1u) * 4u)) & 0x0fu);
+    const uint8_t scale_byte =
+        scales[row * (columns / ERGO_EJWF_MXFP4_BLOCK_VALUES) +
+               column / ERGO_EJWF_MXFP4_BLOCK_VALUES];
+    const float scale = ldexpf(1.0f, (int)scale_byte - 127);
+    const float value = mxfp4_e2m1_value(code) * scale;
+    const size_t output_index = transpose ? column * rows + row : index;
+    output[output_index] = f32_to_bf16_device(value);
+}
+
+static int make_device_room(ergo_rocm_backend_t *backend, size_t bytes,
+                            cache_entry_t *protected_entry);
+static int sample_device_memory(ergo_rocm_backend_t *backend);
+
+static int checked_mul(size_t a, size_t b, size_t *out) {
+    if (!out || (b && a > SIZE_MAX / b)) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static int checked_add_size(size_t a, size_t b, size_t *out) {
+    if (!out || b > SIZE_MAX - a) return 0;
+    *out = a + b;
+    return 1;
+}
+
+static int allocate_device_bytes(ergo_rocm_backend_t *backend,
+                                 void **device_ptr, size_t bytes) {
+    if (!backend || !device_ptr || bytes == 0 ||
+        bytes > SIZE_MAX - backend->device_bytes_current ||
+        hipMalloc(device_ptr, bytes) != hipSuccess) return -1;
+    backend->device_bytes_current += bytes;
+    if (backend->device_bytes_current > backend->device_bytes_peak)
+        backend->device_bytes_peak = backend->device_bytes_current;
+    (void)sample_device_memory(backend);
+    return 0;
+}
+
+static int free_device_bytes_with(ergo_rocm_backend_t *backend, void *device_ptr,
+                                  size_t bytes,
+                                  hipError_t (*free_device)(void *)) {
+    if (!backend || !device_ptr || !free_device) return -1;
+    if (free_device(device_ptr) != hipSuccess) {
+        backend->device_free_failures++;
+        return -1;
+    }
+    if (backend->device_bytes_current < bytes) {
+        backend->device_accounting_errors++;
+        backend->device_bytes_current = 0;
+        return 0;
+    }
+    backend->device_bytes_current -= bytes;
+    return 0;
+}
+
+static int free_device_bytes(ergo_rocm_backend_t *backend, void *device_ptr,
+                             size_t bytes) {
+    return free_device_bytes_with(backend, device_ptr, bytes, hipFree);
+}
+
+static int allocate_transient_device(ergo_rocm_backend_t *backend,
+                                     void **device_ptr, size_t bytes) {
+    if (allocate_device_bytes(backend, device_ptr, bytes) != 0) return -1;
+    if (bytes > SIZE_MAX - backend->transient_bytes_current) {
+        (void)free_device_bytes(backend, *device_ptr, bytes);
+        *device_ptr = NULL;
+        return -1;
+    }
+    backend->transient_bytes_current += bytes;
+    if (backend->transient_bytes_current > backend->transient_bytes_peak)
+        backend->transient_bytes_peak = backend->transient_bytes_current;
+    return 0;
+}
+
+static int free_transient_device(ergo_rocm_backend_t *backend, void *device_ptr,
+                                 size_t bytes) {
+    if (free_device_bytes(backend, device_ptr, bytes) != 0) return -1;
+    if (backend->transient_bytes_current < bytes) {
+        backend->device_accounting_errors++;
+        backend->transient_bytes_current = 0;
+        return -1;
+    }
+    backend->transient_bytes_current -= bytes;
+    return 0;
+}
+
+static void update_scratch_peak(ergo_rocm_backend_t *backend) {
+    size_t scratch = backend->linear_input_capacity +
+                     backend->linear_output_capacity +
+                     backend->factor_input_capacity +
+                     backend->factor_work_capacity +
+                     backend->output_head_input_capacity +
+                     backend->output_head_logits_capacity +
+                     backend->output_head_results_capacity +
+                     backend->output_head_targets_capacity;
+    if (scratch > backend->scratch_bytes_peak)
+        backend->scratch_bytes_peak = scratch;
+}
+
+template <typename T>
+static int ensure_device_buffer(ergo_rocm_backend_t *backend, T **buffer,
+                                size_t *capacity, size_t required_bytes) {
+    if (*capacity >= required_bytes) return 0;
+    if (make_device_room(backend, required_bytes, NULL) < 0) return -1;
+    void *replacement_ptr = NULL;
+    if (allocate_device_bytes(backend, &replacement_ptr, required_bytes) != 0)
+        return -1;
+    T *replacement = static_cast<T *>(replacement_ptr);
+    if (*buffer && free_device_bytes(backend, *buffer, *capacity) != 0) {
+        (void)free_device_bytes(backend, replacement, required_bytes);
+        return -1;
+    }
+    *buffer = replacement;
+    *capacity = required_bytes;
+    update_scratch_peak(backend);
+    return 0;
+}
+
+static void fill_cache_key(cache_key_t *key, int kind) {
+    memset(key, 0, sizeof(*key));
+    key->kind = kind;
+}
+
+static int cache_key_equal(const cache_key_t *a, const cache_key_t *b) {
+    return memcmp(a, b, sizeof(*a)) == 0;
+}
+
+static int32_t cache_entry_index(const ergo_rocm_backend_t *backend,
+                                 const cache_entry_t *entry) {
+    ptrdiff_t index = entry - backend->entries;
+    return index >= 0 && (size_t)index < ERGO_ROCM_CACHE_ENTRIES
+        ? (int32_t)index : -1;
+}
+
+static size_t cache_hash_bucket(const cache_key_t *key) {
+    const uint8_t *bytes = (const uint8_t *)key;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < sizeof(*key); ++i) {
+        hash ^= bytes[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return (size_t)(hash % ERGO_ROCM_CACHE_BUCKETS);
+}
+
+static void cache_lru_remove(ergo_rocm_backend_t *backend, int32_t index) {
+    cache_entry_t *entry = &backend->entries[index];
+    if (entry->lru_prev >= 0)
+        backend->entries[entry->lru_prev].lru_next = entry->lru_next;
+    else if (backend->lru_head == index)
+        backend->lru_head = entry->lru_next;
+    if (entry->lru_next >= 0)
+        backend->entries[entry->lru_next].lru_prev = entry->lru_prev;
+    else if (backend->lru_tail == index)
+        backend->lru_tail = entry->lru_prev;
+    entry->lru_prev = -1;
+    entry->lru_next = -1;
+}
+
+static void cache_lru_push_front(ergo_rocm_backend_t *backend, int32_t index) {
+    cache_entry_t *entry = &backend->entries[index];
+    entry->lru_prev = -1;
+    entry->lru_next = backend->lru_head;
+    if (backend->lru_head >= 0)
+        backend->entries[backend->lru_head].lru_prev = index;
+    else
+        backend->lru_tail = index;
+    backend->lru_head = index;
+}
+
+static void cache_touch(ergo_rocm_backend_t *backend, cache_entry_t *entry) {
+    int32_t index = cache_entry_index(backend, entry);
+    if (index < 0 || backend->lru_head == index) return;
+    cache_lru_remove(backend, index);
+    cache_lru_push_front(backend, index);
+}
+
+static void cache_decay_hit_scores(ergo_rocm_backend_t *backend) {
+    for (size_t i = 0; i < ERGO_ROCM_CACHE_ENTRIES; ++i) {
+        cache_entry_t *entry = &backend->entries[i];
+        if (entry->valid && !entry->persistent) entry->hit_score >>= 1;
+    }
+}
+
+static void cache_hash_insert(ergo_rocm_backend_t *backend, int32_t index) {
+    cache_entry_t *entry = &backend->entries[index];
+    size_t bucket = cache_hash_bucket(&entry->key);
+    entry->hash_next = backend->hash_heads[bucket];
+    backend->hash_heads[bucket] = index;
+}
+
+static void cache_hash_remove(ergo_rocm_backend_t *backend, int32_t index) {
+    cache_entry_t *entry = &backend->entries[index];
+    size_t bucket = cache_hash_bucket(&entry->key);
+    int32_t *link = &backend->hash_heads[bucket];
+    while (*link >= 0) {
+        if (*link == index) {
+            *link = backend->entries[*link].hash_next;
+            break;
+        }
+        link = &backend->entries[*link].hash_next;
+    }
+    entry->hash_next = -1;
+}
+
+static cache_entry_t *cache_find_ready(ergo_rocm_backend_t *backend,
+                                       const cache_key_t *key, size_t bytes) {
+    size_t bucket = cache_hash_bucket(key);
+    for (int32_t index = backend->hash_heads[bucket]; index >= 0;
+         index = backend->entries[index].hash_next) {
+        cache_entry_t *entry = &backend->entries[index];
+        if (entry->valid && entry->ready && entry->bytes == bytes &&
+            cache_key_equal(&entry->key, key)) return entry;
+    }
+    return NULL;
+}
+
+static int make_bf16_cache_key(ergo_rocm_backend_t *backend,
+                               const ergo_compute_weight_key_t *key,
+                               size_t input_width, size_t output_width,
+                               int layout, cache_key_t *cache_key,
+                               size_t *weight_bytes) {
+    size_t elements;
+    if (!backend || !key || !cache_key || !weight_bytes ||
+        key->layer_id < 0 || key->tensor_id < ERGO_COMPUTE_TENSOR_ATTN_QKV ||
+        key->tensor_id > ERGO_COMPUTE_TENSOR_OUTPUT_HEAD ||
+        input_width == 0 || output_width == 0 ||
+        (layout != ERGO_COMPUTE_WEIGHT_OUTPUT_MAJOR &&
+         layout != ERGO_COMPUTE_WEIGHT_INPUT_MAJOR) ||
+        !checked_mul(input_width, output_width, &elements) ||
+        !checked_mul(elements, sizeof(uint16_t), weight_bytes)) return 0;
+    fill_cache_key(cache_key, CACHE_BF16);
+    cache_key->layer_id = key->layer_id;
+    cache_key->expert_id = key->expert_id;
+    cache_key->tensor_id = (int)key->tensor_id;
+    cache_key->layout = layout;
+    cache_key->input_width = input_width;
+    cache_key->output_width = output_width;
+    memcpy(cache_key->config_sha256, backend->config_sha256, 32);
+    memcpy(cache_key->index_sha256, backend->index_sha256, 32);
+    return 1;
+}
+
+static int make_ejwf_cache_key(ergo_rocm_backend_t *backend,
+                               const ergo_ejwf_header_t *header,
+                               cache_key_t *cache_key, size_t *factor_bytes) {
+    size_t hidden_rank, rank_intermediate, a_bytes, b_bytes;
+    if (!backend || !header || !cache_key || !factor_bytes ||
+        header->version != ERGO_EJWF_VERSION || header->layer == 0 ||
+        header->layer >= 64 || header->expert_id >= 256 ||
+        header->dtype != ERGO_EJWF_DTYPE_BF16 ||
+        header->method != ERGO_EJWF_METHOD_RELU2_EXPECTED_DERIVATIVE ||
+        header->hidden == 0 || header->intermediate == 0 || header->rank == 0 ||
+        memcmp(header->config_sha256, backend->config_sha256, 32) != 0 ||
+        memcmp(header->index_sha256, backend->index_sha256, 32) != 0 ||
+        !checked_mul(header->hidden, header->rank, &hidden_rank) ||
+        !checked_mul(header->rank, header->intermediate, &rank_intermediate) ||
+        !checked_mul(hidden_rank, sizeof(uint16_t), &a_bytes) ||
+        !checked_mul(rank_intermediate, sizeof(uint16_t), &b_bytes) ||
+        header->a_up_bytes != a_bytes || header->a_down_t_bytes != a_bytes ||
+        header->b_shared_bytes != b_bytes ||
+        a_bytes > (SIZE_MAX - b_bytes) / 2) return 0;
+    *factor_bytes = 2 * a_bytes + b_bytes;
+    fill_cache_key(cache_key, CACHE_EJWF);
+    cache_key->layer_id = (int)header->layer;
+    cache_key->expert_id = (int32_t)header->expert_id;
+    cache_key->crc32 = header->crc32;
+    cache_key->hidden = header->hidden;
+    cache_key->intermediate = header->intermediate;
+    cache_key->rank = header->rank;
+    memcpy(cache_key->config_sha256, header->config_sha256, 32);
+    memcpy(cache_key->index_sha256, header->index_sha256, 32);
+    return 1;
+}
+
+static int ejwf_mxfp4_device_sizes(
+    const ergo_ejwf_mxfp4_header_t *header, size_t *packed_bytes,
+    size_t *factor_bytes, size_t *hidden_rank_out,
+    size_t *rank_intermediate_out) {
+    size_t hidden_rank, rank_intermediate, packed_up, scale_up;
+    size_t packed_shared, scale_shared, packed_down, scale_down;
+    size_t total = 0, a_bytes, b_bytes;
+    if (!header || !packed_bytes || !factor_bytes || !hidden_rank_out ||
+        !rank_intermediate_out || header->version != ERGO_EJWF_MXFP4_VERSION ||
+        header->dtype != ERGO_EJWF_MXFP4_DTYPE_E2M1_E8M0 ||
+        header->method != ERGO_EJWF_MXFP4_METHOD_RELU2 ||
+        header->layer == 0 || header->layer >= 64 || header->expert_id >= 256 ||
+        !header->payload_crc_valid || header->hidden == 0 ||
+        header->intermediate == 0 || header->rank == 0 ||
+        header->hidden % 32 != 0 || header->intermediate % 32 != 0 ||
+        header->rank % 32 != 0 ||
+        !checked_mul(header->hidden, header->rank, &hidden_rank) ||
+        !checked_mul(header->rank, header->intermediate, &rank_intermediate))
+        return 0;
+    packed_up = hidden_rank / 2;
+    scale_up = hidden_rank / 32;
+    packed_shared = rank_intermediate / 2;
+    scale_shared = rank_intermediate / 32;
+    packed_down = packed_up;
+    scale_down = scale_up;
+    if (!checked_mul(hidden_rank, sizeof(uint16_t), &a_bytes) ||
+        !checked_mul(rank_intermediate, sizeof(uint16_t), &b_bytes) ||
+        a_bytes > (SIZE_MAX - b_bytes) / 2 ||
+        !checked_add_size(total, packed_up, &total) ||
+        !checked_add_size(total, scale_up, &total) ||
+        !checked_add_size(total, packed_shared, &total) ||
+        !checked_add_size(total, scale_shared, &total) ||
+        !checked_add_size(total, packed_down, &total) ||
+        !checked_add_size(total, scale_down, &total) ||
+        header->payload_bytes != total) return 0;
+    *packed_bytes = total;
+    *factor_bytes = 2 * a_bytes + b_bytes;
+    *hidden_rank_out = hidden_rank;
+    *rank_intermediate_out = rank_intermediate;
+    return 1;
+}
+
+static int make_ejwf_mxfp4_cache_key(
+    ergo_rocm_backend_t *backend, const ergo_ejwf_mxfp4_header_t *header,
+    cache_key_t *cache_key, size_t *packed_bytes, size_t *factor_bytes) {
+    size_t hidden_rank, rank_intermediate;
+    if (!backend || !header || !cache_key || !packed_bytes || !factor_bytes ||
+        memcmp(header->config_sha256, backend->config_sha256, 32) != 0 ||
+        memcmp(header->index_sha256, backend->index_sha256, 32) != 0 ||
+        !ejwf_mxfp4_device_sizes(header, packed_bytes, factor_bytes,
+                                 &hidden_rank, &rank_intermediate)) return 0;
+    (void)hidden_rank;
+    (void)rank_intermediate;
+    fill_cache_key(cache_key, CACHE_EJWF_MXFP4);
+    cache_key->layer_id = (int)header->layer;
+    cache_key->expert_id = (int32_t)header->expert_id;
+    cache_key->crc32 = header->payload_crc32;
+    cache_key->hidden = header->hidden;
+    cache_key->intermediate = header->intermediate;
+    cache_key->rank = header->rank;
+    memcpy(cache_key->config_sha256, header->config_sha256, 32);
+    memcpy(cache_key->index_sha256, header->index_sha256, 32);
+    memcpy(cache_key->manifest_sha256, header->manifest_sha256, 32);
+    memcpy(cache_key->artifact_sha256, header->layer_sha256, 32);
+    return 1;
+}
+
+static int cache_pin(ergo_rocm_backend_t *backend, const cache_key_t *key,
+                     size_t bytes) {
+    cache_entry_t *entry = cache_find_ready(backend, key, bytes);
+    if (!entry) return 0;
+    if (entry->pin_count == UINT32_MAX) return -1;
+    entry->pin_count++;
+    cache_touch(backend, entry);
+    return 1;
+}
+
+static int cache_unpin(ergo_rocm_backend_t *backend, const cache_key_t *key,
+                       size_t bytes) {
+    cache_entry_t *entry = cache_find_ready(backend, key, bytes);
+    if (!entry || entry->pin_count == 0) return -1;
+    entry->pin_count--;
+    return 0;
+}
+
+static int cache_mark_persistent(ergo_rocm_backend_t *backend,
+                                 cache_entry_t *entry) {
+    if (!backend || !entry || !entry->valid || !entry->ready) return -1;
+    if (entry->persistent) return 0;
+    if (entry->bytes > backend->max_cache_bytes ||
+        backend->persistent_cache_bytes > backend->max_cache_bytes - entry->bytes)
+        return -1;
+    entry->persistent = 1;
+    backend->persistent_cache_bytes += entry->bytes;
+    backend->persistent_cache_entries++;
+    return 0;
+}
+
+static int cache_unmark_persistent(ergo_rocm_backend_t *backend,
+                                   cache_entry_t *entry) {
+    if (!backend || !entry || !entry->valid || !entry->persistent ||
+        backend->persistent_cache_bytes < entry->bytes ||
+        backend->persistent_cache_entries == 0) return -1;
+    entry->persistent = 0;
+    backend->persistent_cache_bytes -= entry->bytes;
+    backend->persistent_cache_entries--;
+    return 0;
+}
+
+static int backend_bf16_cache_pin(void *user,
+                                  const ergo_compute_weight_key_t *key,
+                                  size_t input_width, size_t output_width,
+                                  int layout) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    cache_key_t cache_key;
+    size_t bytes;
+    if (!make_bf16_cache_key(backend, key, input_width, output_width, layout,
+                             &cache_key, &bytes)) return -1;
+    return cache_pin(backend, &cache_key, bytes);
+}
+
+static int backend_bf16_cache_unpin(void *user,
+                                    const ergo_compute_weight_key_t *key,
+                                    size_t input_width, size_t output_width,
+                                    int layout) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    cache_key_t cache_key;
+    size_t bytes;
+    if (!make_bf16_cache_key(backend, key, input_width, output_width, layout,
+                             &cache_key, &bytes)) return -1;
+    return cache_unpin(backend, &cache_key, bytes);
+}
+
+static int backend_ejwf_cache_pin(void *user,
+                                  const ergo_ejwf_header_t *header) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    cache_key_t cache_key;
+    size_t bytes;
+    if (!make_ejwf_cache_key(backend, header, &cache_key, &bytes)) return -1;
+    return cache_pin(backend, &cache_key, bytes);
+}
+
+static int backend_ejwf_cache_unpin(void *user,
+                                    const ergo_ejwf_header_t *header) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    cache_key_t cache_key;
+    size_t bytes;
+    if (!make_ejwf_cache_key(backend, header, &cache_key, &bytes)) return -1;
+    return cache_unpin(backend, &cache_key, bytes);
+}
+
+static int backend_ejwf_mxfp4_cache_pin(
+    void *user, const ergo_ejwf_mxfp4_header_t *header) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    cache_key_t cache_key;
+    size_t packed_bytes = 0, factor_bytes = 0;
+    if (!make_ejwf_mxfp4_cache_key(backend, header, &cache_key,
+            &packed_bytes, &factor_bytes)) return -1;
+    (void)packed_bytes;
+    return cache_pin(backend, &cache_key, factor_bytes);
+}
+
+static int backend_ejwf_mxfp4_cache_unpin(
+    void *user, const ergo_ejwf_mxfp4_header_t *header) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    cache_key_t cache_key;
+    size_t packed_bytes = 0, factor_bytes = 0;
+    if (!make_ejwf_mxfp4_cache_key(backend, header, &cache_key,
+            &packed_bytes, &factor_bytes)) return -1;
+    (void)packed_bytes;
+    return cache_unpin(backend, &cache_key, factor_bytes);
+}
+
+static int cache_remove_entry(ergo_rocm_backend_t *backend,
+                               cache_entry_t *entry);
+
+static int evict_lowest_rank_except(ergo_rocm_backend_t *backend,
+                                    cache_entry_t *protected_entry) {
+    int32_t candidate = -1;
+    uint32_t lowest_score = UINT32_MAX;
+    for (int32_t index = backend->lru_tail; index >= 0;
+         index = backend->entries[index].lru_prev) {
+        cache_entry_t *entry = &backend->entries[index];
+        if (entry == protected_entry || entry->pin_count != 0 ||
+            entry->persistent) continue;
+        /* Tail-to-head traversal makes equal-frequency eviction oldest-first. */
+        if (candidate < 0 || entry->hit_score < lowest_score) {
+            candidate = index;
+            lowest_score = entry->hit_score;
+        }
+    }
+    if (candidate < 0) return -1;
+    cache_entry_t *victim = &backend->entries[candidate];
+    int kind = victim->key.kind;
+    if (cache_remove_entry(backend, victim) != 0) return -2;
+    if (kind == CACHE_BF16) backend->bf16_evictions++;
+    else if (kind == CACHE_EJWF) backend->ejwf_evictions++;
+    else if (kind == CACHE_EJWF_MXFP4) backend->ejwf_mxfp4_evictions++;
+    return 0;
+}
+
+static int evict_oldest(ergo_rocm_backend_t *backend) {
+    return evict_lowest_rank_except(backend, NULL);
+}
+
+static size_t percent_of(size_t value, unsigned percent) {
+    return (value / 100) * percent + ((value % 100) * percent) / 100;
+}
+
+static int sample_device_memory(ergo_rocm_backend_t *backend) {
+    size_t free_bytes = 0, total_bytes = 0;
+    if (!backend || hipSetDevice(backend->device) != hipSuccess ||
+        hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess ||
+        total_bytes == 0) return -1;
+    backend->gpu_memory_total_bytes = total_bytes;
+    backend->gpu_memory_free_bytes = free_bytes;
+    if (free_bytes < backend->gpu_memory_min_free_bytes ||
+        backend->gpu_memory_min_free_bytes == 0)
+        backend->gpu_memory_min_free_bytes = free_bytes;
+    return 0;
+}
+
+/* Return 1 when the 20% initial-free reserve is available, 0 when only the
+ * requested bytes fit, and -1 when even the requested allocation cannot fit. */
+static int make_device_room(ergo_rocm_backend_t *backend, size_t bytes,
+                            cache_entry_t *protected_entry) {
+    if (sample_device_memory(backend) != 0) return -1;
+    for (;;) {
+        if (backend->gpu_memory_free_bytes >= bytes &&
+            backend->gpu_memory_free_bytes - bytes >=
+                backend->gpu_memory_reserve_bytes) return 1;
+        int evict_status = evict_lowest_rank_except(backend, protected_entry);
+        if (evict_status == -1)
+            return backend->gpu_memory_free_bytes >= bytes ? 0 : -1;
+        if (evict_status != 0) return -1;
+        backend->memory_pressure_evictions++;
+        if (sample_device_memory(backend) != 0) return -1;
+    }
+}
+
+static int cache_acquire(ergo_rocm_backend_t *backend, const cache_key_t *key,
+                         size_t bytes, void **device_data,
+                         cache_entry_t **entry_out, int *is_hit) {
+    if (!backend || !key || !device_data || !entry_out || !is_hit || bytes == 0)
+        return -1;
+    *device_data = NULL;
+    *entry_out = NULL;
+    *is_hit = 0;
+    backend->cache_accesses++;
+    if (backend->cache_accesses % ERGO_ROCM_CACHE_HIT_DECAY_INTERVAL == 0)
+        cache_decay_hit_scores(backend);
+    cache_entry_t *hit_entry = cache_find_ready(backend, key, bytes);
+    if (hit_entry) {
+        cache_touch(backend, hit_entry);
+        if (hit_entry->hit_score != UINT32_MAX) hit_entry->hit_score++;
+        if (key->kind == CACHE_BF16) backend->bf16_hits++;
+        else if (key->kind == CACHE_EJWF) backend->ejwf_hits++;
+        else if (key->kind == CACHE_EJWF_MXFP4) backend->ejwf_mxfp4_hits++;
+        *device_data = hit_entry->device_data;
+        *entry_out = hit_entry;
+        *is_hit = 1;
+        return 0;
+    }
+    if (key->kind == CACHE_BF16) backend->bf16_misses++;
+    else if (key->kind == CACHE_EJWF) backend->ejwf_misses++;
+    else if (key->kind == CACHE_EJWF_MXFP4) backend->ejwf_mxfp4_misses++;
+
+    int cacheable = bytes <= backend->max_cache_bytes;
+    if (cacheable) {
+        while (backend->current_cache_bytes > backend->max_cache_bytes - bytes ||
+               backend->cache_entries >= backend->entry_limit) {
+            if (evict_oldest(backend) != 0) return -1;
+        }
+    }
+    int room = make_device_room(backend, bytes, NULL);
+    if (room < 0) return -1;
+    if (!cacheable || room == 0) {
+        backend->transient_uploads++;
+        return allocate_transient_device(backend, device_data, bytes);
+    }
+    if (backend->free_head < 0) return -1;
+    int32_t slot_index = backend->free_head;
+    cache_entry_t *slot = &backend->entries[slot_index];
+    backend->free_head = slot->free_next;
+    memset(slot, 0, sizeof(*slot));
+    slot->hash_next = -1;
+    slot->lru_prev = -1;
+    slot->lru_next = -1;
+    slot->free_next = -1;
+    void *device_ptr = NULL;
+    if (allocate_device_bytes(backend, &device_ptr, bytes) != 0) {
+        slot->free_next = backend->free_head;
+        backend->free_head = slot_index;
+        return -1;
+    }
+    slot->valid = 1;
+    slot->bytes = bytes;
+    slot->device_data = device_ptr;
+    slot->key = *key;
+    cache_hash_insert(backend, slot_index);
+    cache_lru_push_front(backend, slot_index);
+    backend->cache_entries++;
+    backend->current_cache_bytes += bytes;
+    if (backend->current_cache_bytes > backend->peak_cache_bytes)
+        backend->peak_cache_bytes = backend->current_cache_bytes;
+    *device_data = device_ptr;
+    *entry_out = slot;
+    return 0;
+}
+
+static int cache_remove_entry_with_free(ergo_rocm_backend_t *backend,
+                                        cache_entry_t *entry,
+                                        hipError_t (*free_device)(void *)) {
+    if (!backend || !entry || !entry->valid) return 0;
+    int32_t index = cache_entry_index(backend, entry);
+    if (index < 0 || entry->pin_count != 0 || entry->persistent) return -1;
+    if (free_device_bytes_with(backend, entry->device_data, entry->bytes,
+                               free_device) != 0) {
+        entry->ready = 0;
+        return -1;
+    }
+    cache_hash_remove(backend, index);
+    cache_lru_remove(backend, index);
+    backend->current_cache_bytes -= entry->bytes;
+    backend->cache_entries--;
+    memset(entry, 0, sizeof(*entry));
+    entry->hash_next = -1;
+    entry->lru_prev = -1;
+    entry->lru_next = -1;
+    entry->free_next = backend->free_head;
+    backend->free_head = index;
+    return 0;
+}
+
+static int cache_remove_entry(ergo_rocm_backend_t *backend,
+                              cache_entry_t *entry) {
+    return cache_remove_entry_with_free(backend, entry, hipFree);
+}
+
+#ifdef ERGO_ROCM_TEST_HOOKS
+static cache_entry_t *test_oldest_entry(ergo_rocm_backend_t *backend) {
+    if (!backend) return NULL;
+    int32_t index = backend->lru_tail;
+    while (index >= 0 && (backend->entries[index].pin_count != 0 ||
+                          backend->entries[index].persistent))
+        index = backend->entries[index].lru_prev;
+    return index >= 0 ? &backend->entries[index] : NULL;
+}
+
+static hipError_t test_fail_device_free(void *device_data) {
+    (void)device_data;
+    return hipErrorUnknown;
+}
+
+extern "C" int ergo_rocm_backend_test_set_reserve(
+    ergo_rocm_backend_t *backend, size_t reserve_bytes) {
+    if (!backend) return -1;
+    backend->gpu_memory_reserve_bytes = reserve_bytes;
+    return 0;
+}
+
+extern "C" int ergo_rocm_backend_test_fail_oldest_free(
+    ergo_rocm_backend_t *backend) {
+    if (!backend) return -1;
+    cache_entry_t *entry = test_oldest_entry(backend);
+    if (!entry) return -1;
+    return cache_remove_entry_with_free(backend, entry, test_fail_device_free);
+}
+
+extern "C" size_t ergo_rocm_backend_test_unready_entries(
+    ergo_rocm_backend_t *backend) {
+    size_t count = 0;
+    if (!backend) return 0;
+    for (size_t i = 0; i < ERGO_ROCM_CACHE_ENTRIES; ++i)
+        if (backend->entries[i].valid && !backend->entries[i].ready) count++;
+    return count;
+}
+
+extern "C" int ergo_rocm_backend_test_free_oldest(
+    ergo_rocm_backend_t *backend) {
+    if (!backend) return -1;
+    cache_entry_t *entry = test_oldest_entry(backend);
+    return entry ? cache_remove_entry(backend, entry) : -1;
+}
+
+extern "C" int ergo_rocm_backend_test_set_entry_limit(
+    ergo_rocm_backend_t *backend, size_t max_entries) {
+    if (!backend || max_entries == 0 ||
+        max_entries > ERGO_ROCM_CACHE_ENTRIES ||
+        backend->cache_entries > max_entries) return -1;
+    backend->entry_limit = max_entries;
+    return 0;
+}
+
+extern "C" int ergo_rocm_backend_test_cache_hit_frequency(
+    ergo_rocm_backend_t *backend, const ergo_compute_weight_key_t *key,
+    size_t input_width, size_t output_width, int weight_layout,
+    uint32_t *out_frequency) {
+    cache_key_t cache_key;
+    size_t bytes = 0;
+    if (!backend || !out_frequency ||
+        !make_bf16_cache_key(backend, key, input_width, output_width,
+            weight_layout, &cache_key, &bytes)) return -1;
+    cache_entry_t *entry = cache_find_ready(backend, &cache_key, bytes);
+    if (!entry) return 0;
+    *out_frequency = entry->hit_score;
+    return 1;
+}
+
+extern "C" int ergo_rocm_backend_test_launch_tiled_linear(
+    const uint16_t *device_input, const uint16_t *device_weights,
+    uint16_t *device_output, size_t rows, size_t input_width,
+    size_t output_width, int weight_layout) {
+    if (!device_input || !device_weights || !device_output || rows == 0 ||
+        input_width == 0 || output_width == 0 ||
+        (weight_layout != ERGO_COMPUTE_WEIGHT_OUTPUT_MAJOR &&
+         weight_layout != ERGO_COMPUTE_WEIGHT_INPUT_MAJOR)) return -1;
+    size_t grid_x = (output_width - 1) / 16 + 1;
+    size_t grid_y = (rows - 1) / 16 + 1;
+    if (grid_x > UINT_MAX || grid_y > UINT_MAX || hipSetDevice(0) != hipSuccess)
+        return -1;
+    dim3 grid((unsigned int)grid_x, (unsigned int)grid_y);
+    dim3 block(16, 16);
+    hipLaunchKernelGGL(bf16_linear_kernel, grid, block, 0, 0,
+            device_input, device_weights, device_output, rows, input_width,
+            output_width, weight_layout);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+#endif
+
+
+static int backend_bf16_linear(void *user, const ergo_compute_weight_key_t *key,
+                               const uint16_t *input_bf16, size_t rows,
+                               size_t input_width, const uint16_t *weights_bf16,
+                               size_t output_width, int weight_layout,
+                               uint16_t *output_bf16) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    size_t input_count, weight_count;
+    if (!backend || !key || !input_bf16 || !output_bf16 ||
+        rows == 0 || input_width == 0 || output_width == 0 ||
+        (weight_layout != ERGO_COMPUTE_WEIGHT_OUTPUT_MAJOR &&
+         weight_layout != ERGO_COMPUTE_WEIGHT_INPUT_MAJOR) ||
+        key->layer_id < 0 || key->tensor_id < ERGO_COMPUTE_TENSOR_ATTN_QKV ||
+        key->tensor_id > ERGO_COMPUTE_TENSOR_OUTPUT_HEAD ||
+        input_width > SIZE_MAX / rows || output_width > SIZE_MAX / rows ||
+        input_width > SIZE_MAX / output_width) return -1;
+    input_count = rows * input_width;
+    weight_count = input_width * output_width;
+    size_t output_count = rows * output_width;
+    if (input_count > SIZE_MAX / sizeof(uint16_t) ||
+        weight_count > SIZE_MAX / sizeof(uint16_t) ||
+        output_count > SIZE_MAX / sizeof(uint16_t) ||
+        output_count > (size_t)UINT_MAX ||
+        hipSetDevice(backend->device) != hipSuccess) return -1;
+
+    size_t input_bytes = input_count * sizeof(uint16_t);
+    size_t weight_bytes = weight_count * sizeof(uint16_t);
+    size_t output_bytes = output_count * sizeof(uint16_t);
+    int persistent_weight = key->expert_id == -1 &&
+        (key->tensor_id == ERGO_COMPUTE_TENSOR_ATTN_QKV ||
+         key->tensor_id == ERGO_COMPUTE_TENSOR_ATTN_OUT ||
+         key->tensor_id == ERGO_COMPUTE_TENSOR_DENSE_UP ||
+         key->tensor_id == ERGO_COMPUTE_TENSOR_DENSE_DOWN ||
+         key->tensor_id == ERGO_COMPUTE_TENSOR_SHARED_UP ||
+         key->tensor_id == ERGO_COMPUTE_TENSOR_SHARED_DOWN);
+    if (persistent_weight && weight_bytes > backend->max_cache_bytes) return -1;
+    cache_key_t cache_key;
+    size_t keyed_weight_bytes = 0;
+    if (!make_bf16_cache_key(backend, key, input_width, output_width,
+            weight_layout, &cache_key, &keyed_weight_bytes) ||
+        keyed_weight_bytes != weight_bytes ||
+        (!weights_bf16 && !cache_find_ready(backend, &cache_key, weight_bytes)))
+        return -1;
+
+    const dim3 linear_block(16, 16);
+    const dim3 linear_grid(
+        (unsigned int)((output_width + 15) / 16),
+        (unsigned int)((rows + 15) / 16));
+    if (ensure_device_buffer(backend, &backend->d_linear_input,
+            &backend->linear_input_capacity, input_bytes) != 0 ||
+        ensure_device_buffer(backend, &backend->d_linear_output,
+            &backend->linear_output_capacity, output_bytes) != 0) return -1;
+
+    void *d_weights = NULL;
+    cache_entry_t *entry = NULL;
+    int hit = 0;
+    if (cache_acquire(backend, &cache_key, weight_bytes, &d_weights,
+            &entry, &hit) != 0) return -1;
+    if (persistent_weight && !entry) {
+        (void)free_transient_device(backend, d_weights, weight_bytes);
+        return -1;
+    }
+    if (!hit) {
+        if (!weights_bf16) {
+            if (entry) (void)cache_remove_entry(backend, entry);
+            else (void)free_transient_device(backend, d_weights, weight_bytes);
+            return -1;
+        }
+        if (hipMemcpy(d_weights, weights_bf16, weight_bytes,
+                hipMemcpyHostToDevice) != hipSuccess) {
+            if (entry) (void)cache_remove_entry(backend, entry);
+            else (void)free_transient_device(backend, d_weights, weight_bytes);
+            return -1;
+        }
+        if (entry) entry->ready = 1;
+        backend->bf16_weight_upload_calls++;
+        backend->bf16_weight_upload_bytes += weight_bytes;
+    }
+    if (persistent_weight && cache_mark_persistent(backend, entry) != 0) {
+        (void)cache_remove_entry(backend, entry);
+        return -1;
+    }
+    if (hipMemcpy(backend->d_linear_input, input_bf16, input_bytes,
+            hipMemcpyHostToDevice) != hipSuccess) goto linear_fail;
+    backend->bf16_linear_calls++;
+    backend->bf16_input_upload_bytes += input_bytes;
+    hipLaunchKernelGGL(bf16_linear_kernel, linear_grid, linear_block, 0, 0,
+        backend->d_linear_input, (const uint16_t *)d_weights,
+        backend->d_linear_output, rows, input_width, output_width, weight_layout);
+    if (hipGetLastError() != hipSuccess) goto linear_fail;
+    backend->bf16_kernel_launches++;
+    if (hipDeviceSynchronize() != hipSuccess ||
+        hipMemcpy(output_bf16, backend->d_linear_output, output_bytes,
+                  hipMemcpyDeviceToHost) != hipSuccess) goto linear_fail;
+    backend->bf16_output_download_bytes += output_bytes;
+    if (!entry) (void)free_transient_device(backend, d_weights, weight_bytes);
+    return 0;
+
+linear_fail:
+    (void)hipDeviceSynchronize();
+    if (!entry) (void)free_transient_device(backend, d_weights, weight_bytes);
+    return -1;
+}
+
+static int backend_bf16_output_logits(
+    void *user, const ergo_compute_weight_key_t *key,
+    const float *normalized_input_f32, size_t rows, size_t hidden_size,
+    size_t vocab_size, ergo_output_weight_chunk_reader_t read_weights,
+    void *reader_user, const int64_t *target_ids,
+    uint32_t *top1_ids, float *top1_logits, float *target_logits,
+    float *logsumexp, uint8_t *target_valid) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    size_t input_elements_all, weight_elements, weight_bytes, row_bytes;
+    if (!backend || !key || !normalized_input_f32 || rows == 0 ||
+        hidden_size == 0 || vocab_size == 0 || vocab_size > UINT32_MAX ||
+        !checked_mul(rows, hidden_size, &input_elements_all) ||
+        key->tensor_id != ERGO_COMPUTE_TENSOR_OUTPUT_HEAD ||
+        key->expert_id != -1 || !top1_ids || !top1_logits || !target_logits ||
+        !logsumexp || !target_valid ||
+        !checked_mul(hidden_size, vocab_size, &weight_elements) ||
+        !checked_mul(weight_elements, sizeof(uint16_t), &weight_bytes) ||
+        !checked_mul(hidden_size, sizeof(uint16_t), &row_bytes)) return -1;
+    for (size_t row = 0; row < rows; ++row) {
+        if (target_ids && (target_ids[row] < -1 ||
+            (target_ids[row] >= 0 && (uint64_t)target_ids[row] >= vocab_size)))
+            return -1;
+    }
+    size_t input_elements, input_bytes, logits_elements, logits_bytes;
+    size_t result_bytes, target_bytes;
+    size_t batch_rows = rows < ERGO_ROCM_OUTPUT_BATCH_ROWS
+        ? rows : ERGO_ROCM_OUTPUT_BATCH_ROWS;
+    if (!checked_mul(batch_rows, hidden_size, &input_elements) ||
+        !checked_mul(input_elements, sizeof(float), &input_bytes) ||
+        !checked_mul(batch_rows, vocab_size, &logits_elements) ||
+        !checked_mul(logits_elements, sizeof(float), &logits_bytes) ||
+        !checked_mul(batch_rows, sizeof(output_logits_result_t), &result_bytes) ||
+        !checked_mul(batch_rows, sizeof(int64_t), &target_bytes) ||
+        logits_elements > (size_t)UINT_MAX ||
+        hipSetDevice(backend->device) != hipSuccess) return -1;
+    for (size_t i = 0; i < input_elements_all; ++i)
+        if (!isfinite(normalized_input_f32[i])) return -1;
+
+    cache_key_t cache_key;
+    size_t key_bytes = 0;
+    const unsigned int vocab_grid_x =
+        (unsigned int)((vocab_size - 1) / 16 + 1);
+    if (!make_bf16_cache_key(backend, key, hidden_size, vocab_size,
+            ERGO_COMPUTE_WEIGHT_OUTPUT_MAJOR, &cache_key, &key_bytes) ||
+        key_bytes != weight_bytes) return -1;
+
+    void *device_weights = NULL;
+    cache_entry_t *entry = NULL;
+    int hit = 0;
+    if (cache_acquire(backend, &cache_key, weight_bytes, &device_weights,
+            &entry, &hit) != 0) return -1;
+    int pinned = 0;
+    int launch_in_flight = 0;
+    int result = -1;
+    uint16_t *host_chunk = NULL;
+    if (entry) {
+        if (entry->pin_count == UINT32_MAX) goto output_logits_cleanup;
+        entry->pin_count++;
+        pinned = 1;
+    }
+    if (ensure_device_buffer(backend, &backend->d_output_head_input,
+            &backend->output_head_input_capacity, input_bytes) != 0 ||
+        ensure_device_buffer(backend, &backend->d_output_head_logits,
+            &backend->output_head_logits_capacity, logits_bytes) != 0 ||
+        ensure_device_buffer(backend, &backend->d_output_head_results,
+            &backend->output_head_results_capacity, result_bytes) != 0 ||
+        ensure_device_buffer(backend, &backend->d_output_head_targets,
+            &backend->output_head_targets_capacity, target_bytes) != 0)
+        goto output_logits_cleanup;
+
+    if (!hit) {
+        if (!read_weights) goto output_logits_cleanup;
+        size_t upload_rows = vocab_size < ERGO_ROCM_OUTPUT_UPLOAD_ROWS
+            ? vocab_size : ERGO_ROCM_OUTPUT_UPLOAD_ROWS;
+        size_t upload_elements, upload_bytes;
+        if (!checked_mul(upload_rows, hidden_size, &upload_elements) ||
+            !checked_mul(upload_elements, sizeof(uint16_t), &upload_bytes))
+            goto output_logits_cleanup;
+        host_chunk = (uint16_t *)malloc(upload_bytes);
+        if (!host_chunk) goto output_logits_cleanup;
+        uint64_t uploaded = 0;
+        for (size_t first_vocab = 0; first_vocab < vocab_size;) {
+            size_t chunk_rows = vocab_size - first_vocab;
+            if (chunk_rows > upload_rows) chunk_rows = upload_rows;
+            size_t chunk_elements, chunk_bytes, device_offset;
+            if (!checked_mul(chunk_rows, hidden_size, &chunk_elements) ||
+                !checked_mul(chunk_elements, sizeof(uint16_t), &chunk_bytes) ||
+                !checked_mul(first_vocab, row_bytes, &device_offset) ||
+                read_weights(reader_user, first_vocab, chunk_rows, host_chunk,
+                             upload_elements) != 0 ||
+                hipMemcpy((uint8_t *)device_weights + device_offset, host_chunk,
+                          chunk_bytes, hipMemcpyHostToDevice) != hipSuccess)
+                goto output_logits_cleanup;
+            uploaded += (uint64_t)chunk_bytes;
+            first_vocab += chunk_rows;
+        }
+        if (uploaded != weight_bytes) goto output_logits_cleanup;
+        if (entry) entry->ready = 1;
+        backend->output_head_uploads++;
+        backend->output_head_upload_bytes += uploaded;
+    } else {
+        backend->output_head_cache_hits++;
+    }
+    free(host_chunk);
+    host_chunk = NULL;
+
+    for (size_t first_row = 0; first_row < rows;
+         first_row += ERGO_ROCM_OUTPUT_BATCH_ROWS) {
+        size_t current_rows = rows - first_row;
+        if (current_rows > ERGO_ROCM_OUTPUT_BATCH_ROWS)
+            current_rows = ERGO_ROCM_OUTPUT_BATCH_ROWS;
+        size_t current_input_elements, current_input_bytes;
+        size_t current_logits_elements, current_logits_bytes;
+        size_t current_result_bytes, current_target_bytes;
+        if (!checked_mul(current_rows, hidden_size, &current_input_elements) ||
+            !checked_mul(current_input_elements, sizeof(float), &current_input_bytes) ||
+            !checked_mul(current_rows, vocab_size, &current_logits_elements) ||
+            !checked_mul(current_logits_elements, sizeof(float), &current_logits_bytes) ||
+            !checked_mul(current_rows, sizeof(output_logits_result_t), &current_result_bytes) ||
+            !checked_mul(current_rows, sizeof(int64_t), &current_target_bytes))
+            goto output_logits_cleanup;
+        int64_t host_targets[ERGO_ROCM_OUTPUT_BATCH_ROWS];
+        for (size_t row = 0; row < current_rows; ++row)
+            host_targets[row] = target_ids ? target_ids[first_row + row] : -1;
+        if (hipMemcpy(backend->d_output_head_input,
+                normalized_input_f32 + first_row * hidden_size,
+                current_input_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(backend->d_output_head_targets, host_targets,
+                current_target_bytes, hipMemcpyHostToDevice) != hipSuccess)
+            goto output_logits_cleanup;
+        backend->output_head_input_upload_bytes += current_input_bytes;
+        dim3 gemm_grid(vocab_grid_x,
+                (unsigned int)((current_rows - 1) / 16 + 1));
+        dim3 gemm_block(16, 16);
+        hipLaunchKernelGGL(output_head_gemm_kernel, gemm_grid, gemm_block, 0, 0,
+                backend->d_output_head_input, (const uint16_t *)device_weights,
+                backend->d_output_head_logits, current_rows, hidden_size, vocab_size);
+        launch_in_flight = 1;
+        if (hipGetLastError() != hipSuccess) goto output_logits_cleanup;
+        backend->output_head_gemm_launches++;
+        hipLaunchKernelGGL(output_head_reduce_kernel,
+                dim3((unsigned int)current_rows), dim3(256), 0, 0,
+                backend->d_output_head_logits, current_rows, vocab_size,
+                backend->d_output_head_targets, backend->d_output_head_results);
+        if (hipGetLastError() != hipSuccess) goto output_logits_cleanup;
+        backend->output_head_reduce_launches++;
+        if (hipDeviceSynchronize() != hipSuccess) goto output_logits_cleanup;
+        launch_in_flight = 0;
+        output_logits_result_t host_results[ERGO_ROCM_OUTPUT_BATCH_ROWS];
+        if (hipMemcpy(host_results, backend->d_output_head_results,
+                current_result_bytes, hipMemcpyDeviceToHost) != hipSuccess)
+            goto output_logits_cleanup;
+        backend->output_head_result_download_bytes += current_result_bytes;
+        for (size_t row = 0; row < current_rows; ++row) {
+            const output_logits_result_t *value = &host_results[row];
+            if (!value->valid || !isfinite(value->top1_logit) ||
+                !isfinite(value->logsumexp) ||
+                (target_ids && target_ids[first_row + row] >= 0 &&
+                 !value->target_valid)) goto output_logits_cleanup;
+            top1_ids[first_row + row] = value->top1_id;
+            top1_logits[first_row + row] = value->top1_logit;
+            target_logits[first_row + row] = value->target_logit;
+            logsumexp[first_row + row] = value->logsumexp;
+            target_valid[first_row + row] = value->target_valid;
+        }
+    }
+    if (entry) {
+        if (backend->output_head_persistent_entry &&
+            backend->output_head_persistent_entry != entry) {
+            goto output_logits_cleanup;
+        }
+        if (!backend->output_head_persistent_entry) {
+            if (cache_mark_persistent(backend, entry) != 0)
+                goto output_logits_cleanup;
+            backend->output_head_persistent_entry = entry;
+        }
+    }
+    result = 0;
+
+output_logits_cleanup:
+    free(host_chunk);
+    if (launch_in_flight) (void)hipDeviceSynchronize();
+    if (entry) {
+        if (pinned && entry->pin_count > 0) entry->pin_count--;
+        if (result != 0 && !entry->ready) (void)cache_remove_entry(backend, entry);
+    } else if (device_weights) {
+        (void)free_transient_device(backend, device_weights, weight_bytes);
+    }
+    return result;
+}
+
+static int backend_ejwf_factor_forward(void *user, const ergo_ejwf_view_t *view,
+                                       const uint16_t *inputs_bf16, size_t rows,
+                                       float *outputs, size_t output_capacity) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    if (!backend || !view || !inputs_bf16 || !outputs || rows == 0) return -1;
+    const ergo_ejwf_header_t *h = &view->header;
+    size_t hidden = h->hidden, intermediate = h->intermediate, rank = h->rank;
+    size_t hidden_rank, rank_intermediate, input_count, output_count;
+    size_t input_bytes, output_bytes, factor_bytes, work_elements, work_bytes;
+    if (h->version != ERGO_EJWF_VERSION || h->layer == 0 || h->layer >= 64 ||
+        h->expert_id >= 256 || h->dtype != ERGO_EJWF_DTYPE_BF16 ||
+        h->method != ERGO_EJWF_METHOD_RELU2_EXPECTED_DERIVATIVE ||
+        hidden == 0 || intermediate == 0 || rank == 0 ||
+        memcmp(h->config_sha256, backend->config_sha256, 32) != 0 ||
+        memcmp(h->index_sha256, backend->index_sha256, 32) != 0 ||
+        !checked_mul(hidden, rank, &hidden_rank) ||
+        !checked_mul(rank, intermediate, &rank_intermediate) ||
+        !checked_mul(rows, hidden, &input_count) ||
+        !checked_mul(rows, hidden, &output_count) ||
+        input_count > SIZE_MAX / sizeof(uint16_t) ||
+        output_count > SIZE_MAX / sizeof(float) ||
+        hidden_rank > SIZE_MAX / (2 * sizeof(uint16_t)) ||
+        rank_intermediate > SIZE_MAX / (2 * sizeof(uint16_t))) return -1;
+    size_t a_bytes = hidden_rank * sizeof(uint16_t);
+    size_t b_bytes = rank_intermediate * sizeof(uint16_t);
+    if (h->a_up_bytes != a_bytes || h->a_down_t_bytes != a_bytes ||
+        h->b_shared_bytes != b_bytes || output_count > output_capacity) return -1;
+    if (a_bytes > (SIZE_MAX - b_bytes) / 2) return -1;
+    factor_bytes = 2 * a_bytes + b_bytes;
+    size_t work_per_row = hidden + 2 * rank + intermediate;
+    if (rows > SIZE_MAX / work_per_row) return -1;
+    work_elements = rows * work_per_row;
+    if (work_elements > SIZE_MAX / sizeof(float)) return -1;
+    work_bytes = work_elements * sizeof(float);
+    input_bytes = input_count * sizeof(uint16_t);
+    output_bytes = output_count * sizeof(float);
+    if (hipSetDevice(backend->device) != hipSuccess ||
+        ensure_device_buffer(backend, &backend->d_factor_input_bf16,
+            &backend->factor_input_capacity, input_bytes) != 0 ||
+        ensure_device_buffer(backend, &backend->d_factor_work,
+            &backend->factor_work_capacity, work_bytes) != 0) return -1;
+
+    cache_key_t cache_key;
+    size_t keyed_factor_bytes = 0;
+    if (!make_ejwf_cache_key(backend, h, &cache_key, &keyed_factor_bytes) ||
+        keyed_factor_bytes != factor_bytes ||
+        ((!view->a_up_bf16 || !view->a_down_t_bf16 || !view->b_shared_bf16) &&
+         !cache_find_ready(backend, &cache_key, factor_bytes))) return -1;
+
+    void *device_factors = NULL;
+    cache_entry_t *entry = NULL;
+    int hit = 0;
+    if (cache_acquire(backend, &cache_key, factor_bytes, &device_factors,
+            &entry, &hit) != 0) return -1;
+    if (!hit) {
+        if (!view->a_up_bf16 || !view->a_down_t_bf16 || !view->b_shared_bf16) {
+            if (entry) (void)cache_remove_entry(backend, entry);
+            else (void)free_transient_device(backend, device_factors, factor_bytes);
+            return -1;
+        }
+        uint8_t *dst = (uint8_t *)device_factors;
+        uintptr_t up_address = (uintptr_t)view->a_up_bf16;
+        uintptr_t down_address = (uintptr_t)view->a_down_t_bf16;
+        uintptr_t shared_address = (uintptr_t)view->b_shared_bf16;
+        int contiguous = up_address <= UINTPTR_MAX - a_bytes &&
+            down_address == up_address + a_bytes &&
+            down_address <= UINTPTR_MAX - a_bytes &&
+            shared_address == down_address + a_bytes;
+        if (contiguous) {
+            if (hipMemcpy(dst, view->a_up_bf16, factor_bytes,
+                    hipMemcpyHostToDevice) != hipSuccess) {
+                if (entry) (void)cache_remove_entry(backend, entry);
+                else (void)free_transient_device(backend, device_factors, factor_bytes);
+                return -1;
+            }
+            backend->ejwf_factor_upload_calls++;
+            backend->ejwf_factor_upload_bytes += factor_bytes;
+        } else {
+            if (hipMemcpy(dst, view->a_up_bf16, a_bytes,
+                    hipMemcpyHostToDevice) != hipSuccess) {
+                if (entry) (void)cache_remove_entry(backend, entry);
+                else (void)free_transient_device(backend, device_factors, factor_bytes);
+                return -1;
+            }
+            backend->ejwf_factor_upload_calls++;
+            backend->ejwf_factor_upload_bytes += a_bytes;
+            if (hipMemcpy(dst + a_bytes, view->a_down_t_bf16, a_bytes,
+                    hipMemcpyHostToDevice) != hipSuccess) {
+                if (entry) (void)cache_remove_entry(backend, entry);
+                else (void)free_transient_device(backend, device_factors, factor_bytes);
+                return -1;
+            }
+            backend->ejwf_factor_upload_calls++;
+            backend->ejwf_factor_upload_bytes += a_bytes;
+            if (hipMemcpy(dst + 2 * a_bytes, view->b_shared_bf16, b_bytes,
+                    hipMemcpyHostToDevice) != hipSuccess) {
+                if (entry) (void)cache_remove_entry(backend, entry);
+                else (void)free_transient_device(backend, device_factors, factor_bytes);
+                return -1;
+            }
+            backend->ejwf_factor_upload_calls++;
+            backend->ejwf_factor_upload_bytes += b_bytes;
+        }
+        if (entry) entry->ready = 1;
+    }
+
+    uint16_t *d_input = backend->d_factor_input_bf16;
+    float *work = backend->d_factor_work;
+    float *d_up_rank = work;
+    float *d_mid = d_up_rank + rows * rank;
+    float *d_down_rank = d_mid + rows * intermediate;
+    float *d_output = d_down_rank + rows * rank;
+    const uint16_t *d_a_up = (const uint16_t *)device_factors;
+    const uint16_t *d_a_down = d_a_up + hidden_rank;
+    const uint16_t *d_b_shared = d_a_down + hidden_rank;
+    const unsigned int threads = 256;
+    size_t count = 0;
+    if (hipMemcpy(d_input, inputs_bf16, input_bytes, hipMemcpyHostToDevice) != hipSuccess)
+        goto ejwf_fail;
+    backend->ejwf_input_upload_bytes += input_bytes;
+
+    count = rows * rank;
+    hipLaunchKernelGGL(ejwf_up_rank_kernel,
+        dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads), 0, 0,
+        d_input, d_a_up, d_up_rank, rows, hidden, rank);
+    if (hipGetLastError() != hipSuccess) goto ejwf_fail;
+    backend->ejwf_kernel_launches++;
+    count = rows * intermediate;
+    hipLaunchKernelGGL(ejwf_up_expand_relu2_kernel,
+        dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads), 0, 0,
+        d_up_rank, d_b_shared, d_mid, rows, rank, intermediate);
+    if (hipGetLastError() != hipSuccess) goto ejwf_fail;
+    backend->ejwf_kernel_launches++;
+    count = rows * rank;
+    hipLaunchKernelGGL(ejwf_down_rank_kernel,
+        dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads), 0, 0,
+        d_mid, d_b_shared, d_down_rank, rows, rank, intermediate);
+    if (hipGetLastError() != hipSuccess) goto ejwf_fail;
+    backend->ejwf_kernel_launches++;
+    count = rows * hidden;
+    hipLaunchKernelGGL(ejwf_down_expand_kernel,
+        dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads), 0, 0,
+        d_down_rank, d_a_down, d_output, rows, hidden, rank);
+    if (hipGetLastError() != hipSuccess) goto ejwf_fail;
+    backend->ejwf_kernel_launches++;
+    if (hipDeviceSynchronize() != hipSuccess ||
+        hipMemcpy(outputs, d_output, output_bytes, hipMemcpyDeviceToHost) != hipSuccess)
+        goto ejwf_fail;
+    backend->ejwf_forward_calls++;
+    if (!entry) (void)free_transient_device(backend, device_factors, factor_bytes);
+    return 0;
+
+ejwf_fail:
+    (void)hipDeviceSynchronize();
+    if (!entry) (void)free_transient_device(backend, device_factors, factor_bytes);
+    return -1;
+}
+
+static int decode_ejwf_mxfp4_factors(
+    ergo_rocm_backend_t *backend, const ergo_ejwf_mxfp4_view_t *view,
+    void *device_factors, cache_entry_t *entry, size_t packed_bytes,
+    size_t factor_bytes, size_t hidden_rank, size_t rank_intermediate) {
+    if (!backend || !view || !view->packed_data ||
+        view->packed_bytes != packed_bytes || !device_factors ||
+        hipSetDevice(backend->device) != hipSuccess) return -1;
+    const ergo_ejwf_mxfp4_header_t *h = &view->header;
+    size_t hidden = h->hidden, intermediate = h->intermediate, rank = h->rank;
+    const size_t a_up_packed_bytes = hidden_rank / 2;
+    const size_t a_up_scale_bytes = hidden_rank / 32;
+    const size_t b_shared_packed_bytes = rank_intermediate / 2;
+    const size_t b_shared_scale_bytes = rank_intermediate / 32;
+    const size_t a_down_t_packed_bytes = hidden_rank / 2;
+    const unsigned int threads = 256;
+    size_t count = hidden_rank;
+    const uint8_t *packed = NULL, *a_up = NULL, *a_up_scale = NULL;
+    const uint8_t *b_shared = NULL, *b_shared_scale = NULL;
+    const uint8_t *a_down_t = NULL, *a_down_t_scale = NULL;
+    uint16_t *decoded_up = NULL, *decoded_down = NULL, *decoded_shared = NULL;
+    void *packed_device = NULL;
+    int launch_in_flight = 0;
+    int result = -1;
+    if (make_device_room(backend, packed_bytes, entry) < 0 ||
+        allocate_transient_device(backend, &packed_device, packed_bytes) != 0)
+        goto cleanup;
+    if (hipMemcpy(packed_device, view->packed_data, packed_bytes,
+            hipMemcpyHostToDevice) != hipSuccess) goto cleanup;
+    backend->ejwf_mxfp4_factor_upload_calls++;
+    backend->ejwf_mxfp4_factor_upload_bytes += packed_bytes;
+    packed = (const uint8_t *)packed_device;
+    a_up = packed;
+    a_up_scale = a_up + a_up_packed_bytes;
+    b_shared = a_up_scale + a_up_scale_bytes;
+    b_shared_scale = b_shared + b_shared_packed_bytes;
+    a_down_t = b_shared_scale + b_shared_scale_bytes;
+    a_down_t_scale = a_down_t + a_down_t_packed_bytes;
+    decoded_up = (uint16_t *)device_factors;
+    decoded_down = decoded_up + hidden_rank;
+    decoded_shared = decoded_down + hidden_rank;
+    count = hidden_rank;
+    if ((count + threads - 1) / threads > UINT_MAX) goto cleanup;
+    hipLaunchKernelGGL(ejwf_mxfp4_decode_kernel,
+        dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
+        0, 0, a_up, a_up_scale, decoded_up, hidden, rank, 0);
+    if (hipGetLastError() != hipSuccess) goto cleanup;
+    launch_in_flight = 1;
+    backend->ejwf_mxfp4_decode_launches++;
+    count = rank_intermediate;
+    if ((count + threads - 1) / threads > UINT_MAX) goto cleanup;
+    hipLaunchKernelGGL(ejwf_mxfp4_decode_kernel,
+        dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
+        0, 0, b_shared, b_shared_scale, decoded_shared,
+        rank, intermediate, 0);
+    if (hipGetLastError() != hipSuccess) goto cleanup;
+    backend->ejwf_mxfp4_decode_launches++;
+    count = hidden_rank;
+    if ((count + threads - 1) / threads > UINT_MAX) goto cleanup;
+    hipLaunchKernelGGL(ejwf_mxfp4_decode_kernel,
+        dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
+        0, 0, a_down_t, a_down_t_scale, decoded_down,
+        rank, hidden, 1);
+    if (hipGetLastError() != hipSuccess ||
+        hipDeviceSynchronize() != hipSuccess) goto cleanup;
+    launch_in_flight = 0;
+    backend->ejwf_mxfp4_decode_launches++;
+    if (entry) entry->ready = 1;
+    result = 0;
+cleanup:
+    if (launch_in_flight) (void)hipDeviceSynchronize();
+    if (packed_device &&
+        free_transient_device(backend, packed_device, packed_bytes) != 0)
+        result = -1;
+    (void)factor_bytes;
+    return result;
+}
+
+static int backend_ejwf_mxfp4_factor_cache_stage(
+    void *user, const ergo_ejwf_mxfp4_view_t *view) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    if (!backend || !view || !view->packed_data) return -1;
+    size_t packed_bytes = 0, factor_bytes = 0, hidden_rank = 0;
+    size_t rank_intermediate = 0;
+    cache_key_t cache_key;
+    if (!make_ejwf_mxfp4_cache_key(backend, &view->header, &cache_key,
+            &packed_bytes, &factor_bytes) || view->packed_bytes != packed_bytes ||
+        !checked_mul(view->header.hidden, view->header.rank, &hidden_rank) ||
+        !checked_mul(view->header.rank, view->header.intermediate,
+                     &rank_intermediate)) return -1;
+    void *device_factors = NULL;
+    cache_entry_t *entry = NULL;
+    int hit = 0;
+    if (cache_acquire(backend, &cache_key, factor_bytes, &device_factors,
+            &entry, &hit) != 0) return -1;
+    if (!entry) {
+        if (device_factors)
+            (void)free_transient_device(backend, device_factors, factor_bytes);
+        return -1;
+    }
+    if (entry->pin_count == UINT32_MAX) return -1;
+    entry->pin_count++;
+    if (!hit && decode_ejwf_mxfp4_factors(backend, view, device_factors,
+            entry, packed_bytes, factor_bytes, hidden_rank,
+            rank_intermediate) != 0) {
+        entry->pin_count--;
+        if (!entry->ready) (void)cache_remove_entry(backend, entry);
+        return -1;
+    }
+    return 0;
+}
+
+static int backend_ejwf_mxfp4_factor_forward(
+    void *user, const ergo_ejwf_mxfp4_view_t *view,
+    const uint16_t *inputs_bf16, size_t rows, float *outputs,
+    size_t output_capacity) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    if (!backend || !view || !inputs_bf16 || !outputs || rows == 0) return -1;
+    const ergo_ejwf_mxfp4_header_t *h = &view->header;
+    size_t hidden = h->hidden, intermediate = h->intermediate, rank = h->rank;
+    size_t hidden_rank, rank_intermediate, input_count, output_count;
+    size_t input_bytes, output_bytes, factor_bytes, work_elements, work_bytes;
+    size_t packed_bytes = 0, keyed_packed_bytes = 0, keyed_factor_bytes = 0;
+    if (!ejwf_mxfp4_device_sizes(h, &packed_bytes, &factor_bytes,
+            &hidden_rank, &rank_intermediate) ||
+        !checked_mul(rows, hidden, &input_count) ||
+        !checked_mul(rows, hidden, &output_count) ||
+        input_count > SIZE_MAX / sizeof(uint16_t) ||
+        output_count > SIZE_MAX / sizeof(float) ||
+        output_count > output_capacity) return -1;
+    size_t work_per_row = hidden + 2 * rank + intermediate;
+    if (work_per_row < hidden || rows > SIZE_MAX / work_per_row) return -1;
+    work_elements = rows * work_per_row;
+    if (work_elements > SIZE_MAX / sizeof(float)) return -1;
+    work_bytes = work_elements * sizeof(float);
+    input_bytes = input_count * sizeof(uint16_t);
+    output_bytes = output_count * sizeof(float);
+
+    cache_key_t cache_key;
+    if (!make_ejwf_mxfp4_cache_key(backend, h, &cache_key,
+            &keyed_packed_bytes, &keyed_factor_bytes) ||
+        keyed_packed_bytes != packed_bytes ||
+        keyed_factor_bytes != factor_bytes ||
+        (view->packed_data && view->packed_bytes != packed_bytes) ||
+        (!view->packed_data && !cache_find_ready(backend, &cache_key,
+                                                  factor_bytes))) return -1;
+    if (hipSetDevice(backend->device) != hipSuccess ||
+        ensure_device_buffer(backend, &backend->d_factor_input_bf16,
+            &backend->factor_input_capacity, input_bytes) != 0 ||
+        ensure_device_buffer(backend, &backend->d_factor_work,
+            &backend->factor_work_capacity, work_bytes) != 0) return -1;
+
+    void *device_factors = NULL;
+    cache_entry_t *entry = NULL;
+    int hit = 0;
+    int entry_temp_pin = 0;
+    int launch_in_flight = 0;
+    int result = -1;
+    if (cache_acquire(backend, &cache_key, factor_bytes, &device_factors,
+            &entry, &hit) != 0) goto mxfp4_cleanup;
+    if (entry) {
+        if (entry->pin_count == UINT32_MAX) goto mxfp4_cleanup;
+        entry->pin_count++;
+        entry_temp_pin = 1;
+    }
+    if (!hit && decode_ejwf_mxfp4_factors(backend, view, device_factors,
+            entry, packed_bytes, factor_bytes, hidden_rank,
+            rank_intermediate) != 0) goto mxfp4_cleanup;
+
+    {
+        uint16_t *d_input = backend->d_factor_input_bf16;
+        float *work = backend->d_factor_work;
+        float *d_up_rank = work;
+        float *d_mid = d_up_rank + rows * rank;
+        float *d_down_rank = d_mid + rows * intermediate;
+        float *d_output = d_down_rank + rows * rank;
+        const uint16_t *d_a_up = (const uint16_t *)device_factors;
+        const uint16_t *d_a_down = d_a_up + hidden_rank;
+        const uint16_t *d_b_shared = d_a_down + hidden_rank;
+        const unsigned int threads = 256;
+        size_t count = 0;
+        if (hipMemcpy(d_input, inputs_bf16, input_bytes,
+                hipMemcpyHostToDevice) != hipSuccess) goto mxfp4_cleanup;
+        backend->ejwf_input_upload_bytes += input_bytes;
+
+        count = rows * rank;
+        if ((count + threads - 1) / threads > UINT_MAX) goto mxfp4_cleanup;
+        hipLaunchKernelGGL(ejwf_up_rank_kernel,
+            dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
+            0, 0, d_input, d_a_up, d_up_rank, rows, hidden, rank);
+        if (hipGetLastError() != hipSuccess) goto mxfp4_cleanup;
+        launch_in_flight = 1;
+        backend->ejwf_kernel_launches++;
+
+        count = rows * intermediate;
+        if ((count + threads - 1) / threads > UINT_MAX) goto mxfp4_cleanup;
+        hipLaunchKernelGGL(ejwf_up_expand_relu2_kernel,
+            dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
+            0, 0, d_up_rank, d_b_shared, d_mid, rows, rank, intermediate);
+        if (hipGetLastError() != hipSuccess) goto mxfp4_cleanup;
+        backend->ejwf_kernel_launches++;
+
+        count = rows * rank;
+        hipLaunchKernelGGL(ejwf_down_rank_kernel,
+            dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
+            0, 0, d_mid, d_b_shared, d_down_rank, rows, rank, intermediate);
+        if (hipGetLastError() != hipSuccess) goto mxfp4_cleanup;
+        backend->ejwf_kernel_launches++;
+
+        count = rows * hidden;
+        hipLaunchKernelGGL(ejwf_down_expand_kernel,
+            dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
+            0, 0, d_down_rank, d_a_down, d_output, rows, hidden, rank);
+        if (hipGetLastError() != hipSuccess ||
+            hipDeviceSynchronize() != hipSuccess) goto mxfp4_cleanup;
+        launch_in_flight = 0;
+        backend->ejwf_kernel_launches++;
+        if (hipMemcpy(outputs, d_output, output_bytes,
+                hipMemcpyDeviceToHost) != hipSuccess) goto mxfp4_cleanup;
+    }
+    backend->ejwf_mxfp4_forward_calls++;
+    result = 0;
+
+mxfp4_cleanup:
+    if (launch_in_flight) (void)hipDeviceSynchronize();
+    if (entry && entry_temp_pin && entry->pin_count > 0)
+        entry->pin_count--;
+    if (entry) {
+        if (result != 0 && !entry->ready) (void)cache_remove_entry(backend, entry);
+    } else if (device_factors) {
+        (void)free_transient_device(backend, device_factors, factor_bytes);
+    }
+    return result;
+}
+
+static int backend_get_stats(void *user, ergo_compute_backend_stats_t *out) {
+    return ergo_rocm_backend_get_stats((ergo_rocm_backend_t *)user, out);
+}
+
+extern "C" int ergo_rocm_device_available(void) {
+    int count = 0;
+    return hipGetDeviceCount(&count) == hipSuccess && count > 0;
+}
+
+extern "C" ergo_rocm_backend_t *ergo_rocm_backend_create(
+    size_t max_cache_bytes, const uint8_t config_sha256[32],
+    const uint8_t index_sha256[32]) {
+    int device_count = 0;
+    if (!config_sha256 || !index_sha256 ||
+        hipGetDeviceCount(&device_count) != hipSuccess || device_count < 1 ||
+        hipSetDevice(0) != hipSuccess) return NULL;
+    ergo_rocm_backend_t *backend =
+        (ergo_rocm_backend_t *)calloc(1, sizeof(*backend));
+    if (!backend) return NULL;
+    backend->device = 0;
+    backend->entry_limit = ERGO_ROCM_CACHE_ENTRIES;
+    backend->free_head = 0;
+    backend->lru_head = -1;
+    backend->lru_tail = -1;
+    for (size_t i = 0; i < ERGO_ROCM_CACHE_BUCKETS; ++i)
+        backend->hash_heads[i] = -1;
+    for (size_t i = 0; i < ERGO_ROCM_CACHE_ENTRIES; ++i) {
+        backend->entries[i].hash_next = -1;
+        backend->entries[i].lru_prev = -1;
+        backend->entries[i].lru_next = -1;
+        backend->entries[i].free_next = i + 1 < ERGO_ROCM_CACHE_ENTRIES
+            ? (int32_t)(i + 1) : -1;
+    }
+    if (sample_device_memory(backend) != 0) {
+        free(backend);
+        return NULL;
+    }
+    backend->gpu_memory_initial_free_bytes = backend->gpu_memory_free_bytes;
+    backend->gpu_memory_reserve_bytes = backend->gpu_memory_initial_free_bytes -
+        percent_of(backend->gpu_memory_initial_free_bytes,
+                   ERGO_ROCM_CACHE_BUDGET_PERCENT);
+    size_t available_budget = percent_of(backend->gpu_memory_initial_free_bytes,
+                                         ERGO_ROCM_CACHE_BUDGET_PERCENT);
+    backend->max_cache_bytes = max_cache_bytes < available_budget
+        ? max_cache_bytes : available_budget;
+    memcpy(backend->config_sha256, config_sha256, 32);
+    memcpy(backend->index_sha256, index_sha256, 32);
+    return backend;
+}
+
+extern "C" void ergo_rocm_backend_destroy(ergo_rocm_backend_t *backend) {
+    if (!backend) return;
+    if (hipSetDevice(backend->device) != hipSuccess) {
+        fprintf(stderr, "[ergo-rocm] cleanup could not select device %d\n", backend->device);
+        free(backend);
+        return;
+    }
+    if (hipDeviceSynchronize() != hipSuccess)
+        fprintf(stderr, "[ergo-rocm] cleanup device synchronization failed\n");
+    backend->output_head_persistent_entry = NULL;
+    for (size_t i = 0; i < ERGO_ROCM_CACHE_ENTRIES; ++i)
+        if (backend->entries[i].valid && backend->entries[i].persistent)
+            (void)cache_unmark_persistent(backend, &backend->entries[i]);
+    for (size_t i = 0; i < ERGO_ROCM_CACHE_ENTRIES; ++i) {
+        cache_entry_t *entry = &backend->entries[i];
+        if (entry->valid && cache_remove_entry(backend, entry) != 0)
+            fprintf(stderr, "[ergo-rocm] cleanup failed to free cache entry bytes=%zu\n",
+                    entry->bytes);
+    }
+    if (backend->d_linear_input && free_device_bytes(backend,
+            backend->d_linear_input, backend->linear_input_capacity) != 0)
+        fprintf(stderr, "[ergo-rocm] cleanup failed to free linear input scratch\n");
+    if (backend->d_linear_output && free_device_bytes(backend,
+            backend->d_linear_output, backend->linear_output_capacity) != 0)
+        fprintf(stderr, "[ergo-rocm] cleanup failed to free linear output scratch\n");
+    if (backend->d_factor_input_bf16 && free_device_bytes(backend,
+            backend->d_factor_input_bf16, backend->factor_input_capacity) != 0)
+        fprintf(stderr, "[ergo-rocm] cleanup failed to free EJWF input scratch\n");
+    if (backend->d_factor_work && free_device_bytes(backend,
+            backend->d_factor_work, backend->factor_work_capacity) != 0)
+        fprintf(stderr, "[ergo-rocm] cleanup failed to free EJWF scratch\n");
+    if (backend->d_output_head_input && free_device_bytes(backend,
+            backend->d_output_head_input, backend->output_head_input_capacity) != 0)
+        fprintf(stderr, "[ergo-rocm] cleanup failed to free output-head input scratch\n");
+    if (backend->d_output_head_logits && free_device_bytes(backend,
+            backend->d_output_head_logits, backend->output_head_logits_capacity) != 0)
+        fprintf(stderr, "[ergo-rocm] cleanup failed to free output-head logits scratch\n");
+    if (backend->d_output_head_results && free_device_bytes(backend,
+            backend->d_output_head_results, backend->output_head_results_capacity) != 0)
+        fprintf(stderr, "[ergo-rocm] cleanup failed to free output-head result scratch\n");
+    if (backend->d_output_head_targets && free_device_bytes(backend,
+            backend->d_output_head_targets, backend->output_head_targets_capacity) != 0)
+        fprintf(stderr, "[ergo-rocm] cleanup failed to free output-head target scratch\n");
+    free(backend);
+}
+
+extern "C" ergo_compute_backend_t ergo_rocm_backend_interface(
+    ergo_rocm_backend_t *backend) {
+    ergo_compute_backend_t api = {0};
+    if (backend) {
+        api.user = backend;
+        api.bf16_weight_cache_pin = backend_bf16_cache_pin;
+        api.bf16_weight_cache_unpin = backend_bf16_cache_unpin;
+        api.ejwf_factor_cache_pin = backend_ejwf_cache_pin;
+        api.ejwf_factor_cache_unpin = backend_ejwf_cache_unpin;
+        api.ejwf_mxfp4_factor_cache_pin = backend_ejwf_mxfp4_cache_pin;
+        api.ejwf_mxfp4_factor_cache_unpin = backend_ejwf_mxfp4_cache_unpin;
+        api.ejwf_mxfp4_factor_cache_stage = backend_ejwf_mxfp4_factor_cache_stage;
+        api.bf16_linear = backend_bf16_linear;
+        api.bf16_output_logits = backend_bf16_output_logits;
+        api.ejwf_factor_forward = backend_ejwf_factor_forward;
+        api.ejwf_mxfp4_factor_forward = backend_ejwf_mxfp4_factor_forward;
+        api.get_stats = backend_get_stats;
+    }
+    return api;
+}
+
+extern "C" int ergo_rocm_backend_get_stats(
+    ergo_rocm_backend_t *backend, ergo_compute_backend_stats_t *out) {
+    if (!backend || !out || sample_device_memory(backend) != 0) return -1;
+    size_t scratch = backend->linear_input_capacity +
+                     backend->linear_output_capacity +
+                     backend->factor_input_capacity +
+                     backend->factor_work_capacity +
+                     backend->output_head_input_capacity +
+                     backend->output_head_logits_capacity +
+                     backend->output_head_results_capacity +
+                     backend->output_head_targets_capacity;
+    *out = (ergo_compute_backend_stats_t){
+        .max_bytes = backend->max_cache_bytes,
+        .current_bytes = backend->current_cache_bytes,
+        .peak_bytes = backend->peak_cache_bytes,
+        .entries = backend->cache_entries,
+        .max_entries = backend->entry_limit,
+        .persistent_cache_bytes = backend->persistent_cache_bytes,
+        .persistent_cache_entries = backend->persistent_cache_entries,
+        .device_bytes_current = backend->device_bytes_current,
+        .device_bytes_peak = backend->device_bytes_peak,
+        .scratch_bytes_peak = backend->scratch_bytes_peak,
+        .transient_bytes_current = backend->transient_bytes_current,
+        .gpu_memory_total_bytes = backend->gpu_memory_total_bytes,
+        .gpu_memory_free_bytes = backend->gpu_memory_free_bytes,
+        .gpu_memory_initial_free_bytes = backend->gpu_memory_initial_free_bytes,
+        .gpu_memory_min_free_bytes = backend->gpu_memory_min_free_bytes,
+        .gpu_memory_reserve_bytes = backend->gpu_memory_reserve_bytes,
+        .scratch_bytes = scratch,
+        .transient_bytes_peak = backend->transient_bytes_peak,
+        .transient_uploads = backend->transient_uploads,
+        .memory_pressure_evictions = backend->memory_pressure_evictions,
+        .device_free_failures = backend->device_free_failures,
+        .device_accounting_errors = backend->device_accounting_errors,
+        .bf16_hits = backend->bf16_hits,
+        .bf16_misses = backend->bf16_misses,
+        .bf16_evictions = backend->bf16_evictions,
+        .ejwf_hits = backend->ejwf_hits,
+        .ejwf_misses = backend->ejwf_misses,
+        .ejwf_evictions = backend->ejwf_evictions,
+        .ejwf_mxfp4_hits = backend->ejwf_mxfp4_hits,
+        .ejwf_mxfp4_misses = backend->ejwf_mxfp4_misses,
+        .ejwf_mxfp4_evictions = backend->ejwf_mxfp4_evictions,
+        .ejwf_mxfp4_factor_upload_calls =
+            backend->ejwf_mxfp4_factor_upload_calls,
+        .ejwf_mxfp4_factor_upload_bytes =
+            backend->ejwf_mxfp4_factor_upload_bytes,
+        .ejwf_mxfp4_decode_launches = backend->ejwf_mxfp4_decode_launches,
+        .ejwf_mxfp4_forward_calls = backend->ejwf_mxfp4_forward_calls,
+        .ejwf_factor_upload_calls = backend->ejwf_factor_upload_calls,
+        .ejwf_factor_upload_bytes = backend->ejwf_factor_upload_bytes,
+        .ejwf_input_upload_bytes = backend->ejwf_input_upload_bytes,
+        .output_head_cache_hits = backend->output_head_cache_hits,
+        .output_head_uploads = backend->output_head_uploads,
+        .output_head_upload_bytes = backend->output_head_upload_bytes,
+        .bf16_linear_calls = backend->bf16_linear_calls,
+        .bf16_kernel_launches = backend->bf16_kernel_launches,
+        .bf16_input_upload_bytes = backend->bf16_input_upload_bytes,
+        .bf16_output_download_bytes = backend->bf16_output_download_bytes,
+        .bf16_weight_upload_calls = backend->bf16_weight_upload_calls,
+        .bf16_weight_upload_bytes = backend->bf16_weight_upload_bytes,
+        .ejwf_forward_calls = backend->ejwf_forward_calls,
+        .ejwf_kernel_launches = backend->ejwf_kernel_launches,
+        .output_head_gemm_launches = backend->output_head_gemm_launches,
+        .output_head_reduce_launches = backend->output_head_reduce_launches,
+        .output_head_input_upload_bytes = backend->output_head_input_upload_bytes,
+        .output_head_result_download_bytes = backend->output_head_result_download_bytes,
+    };
+    return 0;
+}

@@ -14,8 +14,26 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include "json.h"
 #include "compat.h"
+
+/* json.h returns a malloc-backed tree: string values and object keys own
+ * separate allocations. Free it after metadata has been copied out. */
+static void st_json_free(jval *v) {
+    if (!v) return;
+    if (v->t == J_STR) {
+        free(v->str);
+    } else if (v->t == J_ARR || v->t == J_OBJ) {
+        for (int i = 0; i < v->len; ++i) {
+            st_json_free(v->kids[i]);
+            if (v->t == J_OBJ) free(v->keys[i]);
+        }
+        free(v->kids);
+        if (v->t == J_OBJ) free(v->keys);
+    }
+    free(v);
+}
 
 typedef struct {
     char   *name;
@@ -121,10 +139,14 @@ static int st_collect_index_paths(const char *snap_dir, char files[ST_MAX_SHARDS
     jval *root = json_parse(buf, &arena);
     free(buf);
     if (!root || root->t != J_OBJ) {
+        st_json_free(root);
+        free(arena);
         return 0;
     }
     jval *weight_map = json_get(root, "weight_map");
     if (!weight_map || weight_map->t != J_OBJ || weight_map->len <= 0) {
+        st_json_free(root);
+        free(arena);
         return 0;
     }
     for (int i = 0; i < weight_map->len; i++) {
@@ -147,6 +169,8 @@ static int st_collect_index_paths(const char *snap_dir, char files[ST_MAX_SHARDS
         }
         free(path);
     }
+    st_json_free(root);
+    free(arena);
     return *nf > 0;
 }
 
@@ -155,9 +179,9 @@ static void st_sort_paths(char files[ST_MAX_SHARDS][1024], int nf) {
         for (int b = a + 1; b < nf; b++) {
             if (strcmp(files[a], files[b]) > 0) {
                 char tmp[1024];
-                strcpy(tmp, files[a]);
-                strcpy(files[a], files[b]);
-                strcpy(files[b], tmp);
+                memcpy(tmp, files[a], sizeof(tmp));
+                memcpy(files[a], files[b], sizeof(files[a]));
+                memcpy(files[b], tmp, sizeof(files[b]));
             }
         }
     }
@@ -209,6 +233,13 @@ static void st_init(shards *S, const char *snap_dir) {
         int64_t data_start = 8 + (int64_t)hlen;
         char *arena = NULL;
         jval *root = json_parse(hdr, &arena);
+        if (!root || root->t != J_OBJ) {
+            st_json_free(root);
+            free(arena);
+            free(hdr);
+            fprintf(stderr, "invalid safetensors JSON header in %s\n", files[fi]);
+            exit(1);
+        }
         for (int i = 0; i < root->len; i++) {
             const char *name = root->keys[i];
             if (!strcmp(name, "__metadata__")) continue;
@@ -225,7 +256,8 @@ static void st_init(shards *S, const char *snap_dir) {
             for (int k = 0; k < t->ndim && k < 3; k++) t->shape[k] = (int64_t)shp->kids[k]->num;
             t->numel = numel;
         }
-        free(arena); /* i jval restano leakati: ok, una tantum all'avvio */
+        st_json_free(root);
+        free(arena);
         free(hdr);
     }
     /* indice hash costruito a fine indicizzazione (gli indici restano validi dopo i realloc) */
@@ -237,6 +269,161 @@ static void st_init(shards *S, const char *snap_dir) {
         while (S->hidx[h] >= 0) h = (h + 1) & (S->hcap - 1);
         S->hidx[h] = i;
     }
+}
+
+/* Open and index one Safetensors file without scanning sibling shards. Unlike
+ * st_init(), this helper is fail-closed and never exits the host process. */
+static inline void st_destroy_file(shards *S) {
+    if (!S) return;
+    for (int i = 0; i < S->nfd; ++i) {
+        if (S->fds[i] >= 0) close(S->fds[i]);
+        if (S->dfds[i] >= 0) close(S->dfds[i]);
+        free(S->paths[i]);
+    }
+    for (int i = 0; i < S->n; ++i) free(S->t[i].name);
+    free(S->t);
+    free(S->hidx);
+    memset(S, 0, sizeof(*S));
+}
+
+static inline int st_file_read_exact(int fd, void *buf, size_t size,
+                                     off_t offset) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < size) {
+        ssize_t n = pread(fd, p + done, size - done,
+                          offset + (off_t)done);
+        if (n <= 0) return 0;
+        done += (size_t)n;
+    }
+    return 1;
+}
+
+static inline int st_init_file(shards *S, const char *path) {
+    if (!S || !path || !*path) return -1;
+    memset(S, 0, sizeof(*S));
+    S->cap = 8;
+    S->t = (st_tensor *)calloc((size_t)S->cap, sizeof(*S->t));
+    if (!S->t) return -1;
+    int fd = open(path, COMPAT_O_RDONLY);
+    if (fd < 0) goto fail;
+    S->fds[0] = fd;
+    S->dfds[0] = -1;
+    S->nfd = 1;
+    S->paths[0] = strdup(path);
+    if (!S->paths[0]) goto fail;
+
+    struct stat file_stat;
+    uint64_t header_bytes = 0;
+    if (fstat(fd, &file_stat) != 0 || file_stat.st_size < 8 ||
+        !st_file_read_exact(fd, &header_bytes, sizeof(header_bytes), 0) ||
+        header_bytes > (uint64_t)file_stat.st_size - 8 ||
+        header_bytes > (uint64_t)SIZE_MAX - 1 || header_bytes > INT64_MAX - 8)
+        goto fail;
+    char *header = (char *)malloc((size_t)header_bytes + 1);
+    if (!header) goto fail;
+    if (!st_file_read_exact(fd, header, (size_t)header_bytes, 8)) {
+        free(header);
+        goto fail;
+    }
+    header[header_bytes] = '\0';
+    char *arena = NULL;
+    jval *root = json_parse(header, &arena);
+    int ok = root && root->t == J_OBJ;
+    int64_t data_start = (int64_t)(8 + header_bytes);
+    for (int i = 0; ok && i < root->len; ++i) {
+        const char *name = root->keys[i];
+        if (!strcmp(name, "__metadata__")) continue;
+        jval *meta = root->kids[i];
+        jval *dtype_value = json_get(meta, "dtype");
+        jval *offsets = json_get(meta, "data_offsets");
+        jval *shape = json_get(meta, "shape");
+        if (!dtype_value || dtype_value->t != J_STR || !dtype_value->str ||
+            !offsets || offsets->t != J_ARR || offsets->len != 2 ||
+            !shape || shape->t != J_ARR || shape->len < 1 || shape->len > 3) {
+            ok = 0;
+            break;
+        }
+        int dtype;
+        if (!strcmp(dtype_value->str, "BF16")) dtype = 0;
+        else if (!strcmp(dtype_value->str, "F16")) dtype = 1;
+        else if (!strcmp(dtype_value->str, "F32")) dtype = 2;
+        else if (!strcmp(dtype_value->str, "U8") ||
+                 !strcmp(dtype_value->str, "I8")) dtype = 3;
+        else { ok = 0; break; }
+        jval *begin_value = offsets->kids[0];
+        jval *end_value = offsets->kids[1];
+        if (!begin_value || begin_value->t != J_NUM ||
+            !end_value || end_value->t != J_NUM ||
+            begin_value->num < 0 || end_value->num < begin_value->num ||
+            end_value->num > (double)INT64_MAX) { ok = 0; break; }
+        int64_t begin = (int64_t)begin_value->num;
+        int64_t end = (int64_t)end_value->num;
+        if ((double)begin != begin_value->num ||
+            (double)end != end_value->num ||
+            begin > INT64_MAX - data_start || end > INT64_MAX - data_start ||
+            data_start + end > file_stat.st_size) { ok = 0; break; }
+        int64_t numel = 1;
+        int64_t shape_values[3] = {0, 0, 0};
+        for (int axis = 0; axis < shape->len; ++axis) {
+            jval *dim_value = shape->kids[axis];
+            if (!dim_value || dim_value->t != J_NUM || dim_value->num <= 0 ||
+                dim_value->num > (double)INT64_MAX) { ok = 0; break; }
+            int64_t dim = (int64_t)dim_value->num;
+            if ((double)dim != dim_value->num || numel > INT64_MAX / dim) {
+                ok = 0;
+                break;
+            }
+            shape_values[axis] = dim;
+            numel *= dim;
+        }
+        if (!ok) break;
+        int64_t element_bytes = dtype == 2 ? 4 : (dtype == 3 ? 1 : 2);
+        if (numel > INT64_MAX / element_bytes ||
+            end - begin != numel * element_bytes) { ok = 0; break; }
+        if (S->n == S->cap) {
+            int new_cap = S->cap * 2;
+            st_tensor *new_t = (st_tensor *)realloc(
+                S->t, (size_t)new_cap * sizeof(*S->t));
+            if (!new_t) { ok = 0; break; }
+            memset(new_t + S->cap, 0,
+                   (size_t)(new_cap - S->cap) * sizeof(*new_t));
+            S->t = new_t;
+            S->cap = new_cap;
+        }
+        st_tensor *tensor = &S->t[S->n];
+        tensor->name = strdup(name);
+        if (!tensor->name) { ok = 0; break; }
+        tensor->fd = fd;
+        tensor->off = data_start + begin;
+        tensor->nbytes = end - begin;
+        tensor->dtype = dtype;
+        tensor->ndim = shape->len;
+        memcpy(tensor->shape, shape_values, sizeof(shape_values));
+        tensor->numel = numel;
+        S->n++;
+    }
+    st_json_free(root);
+    free(arena);
+    free(header);
+    if (!ok || S->n == 0) goto fail;
+
+    S->hcap = 1;
+    while (S->hcap < S->n * 2) S->hcap <<= 1;
+    S->hidx = (int *)malloc((size_t)S->hcap * sizeof(*S->hidx));
+    if (!S->hidx) goto fail;
+    for (int i = 0; i < S->hcap; ++i) S->hidx[i] = -1;
+    for (int i = 0; i < S->n; ++i) {
+        uint64_t bucket = st_hash(S->t[i].name) & (uint64_t)(S->hcap - 1);
+        while (S->hidx[bucket] >= 0)
+            bucket = (bucket + 1) & (uint64_t)(S->hcap - 1);
+        S->hidx[bucket] = i;
+    }
+    return 0;
+
+fail:
+    st_destroy_file(S);
+    return -1;
 }
 
 static st_tensor *st_find(shards *S, const char *name) {

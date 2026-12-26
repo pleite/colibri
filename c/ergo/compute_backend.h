@@ -1,0 +1,143 @@
+#ifndef ERGO_COMPUTE_BACKEND_H
+#define ERGO_COMPUTE_BACKEND_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "formats/ejwf_v1.h"
+#include "formats/ejwf_mxfp4_v1.h"
+
+/* Optional synchronous kernel vtable. The caller owns its context; weight keys
+ * identify immutable tensors within the bound model/checkpoint scope. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+    ERGO_COMPUTE_WEIGHT_OUTPUT_MAJOR = 0,
+    ERGO_COMPUTE_WEIGHT_INPUT_MAJOR = 1
+};
+
+typedef enum {
+    ERGO_COMPUTE_TENSOR_ATTN_QKV = 1,
+    ERGO_COMPUTE_TENSOR_ATTN_OUT = 2,
+    ERGO_COMPUTE_TENSOR_DENSE_UP = 3,
+    ERGO_COMPUTE_TENSOR_DENSE_DOWN = 4,
+    ERGO_COMPUTE_TENSOR_EXPERT_UP = 5,
+    ERGO_COMPUTE_TENSOR_EXPERT_DOWN = 6,
+    ERGO_COMPUTE_TENSOR_SHARED_UP = 7,
+    ERGO_COMPUTE_TENSOR_SHARED_DOWN = 8,
+    ERGO_COMPUTE_TENSOR_OUTPUT_HEAD = 9
+} ergo_compute_tensor_id_t;
+
+typedef struct {
+    int layer_id;
+    int32_t expert_id; /* -1 for a non-routed tensor */
+    ergo_compute_tensor_id_t tensor_id;
+} ergo_compute_weight_key_t;
+
+typedef struct {
+    size_t max_bytes;
+    size_t current_bytes;
+    size_t peak_bytes;
+    size_t entries;
+    size_t max_entries;
+    size_t persistent_cache_bytes;
+    size_t persistent_cache_entries;
+    size_t device_bytes_current;
+    size_t device_bytes_peak;
+    size_t scratch_bytes_peak;
+    size_t transient_bytes_current;
+    size_t gpu_memory_total_bytes;
+    size_t gpu_memory_free_bytes;
+    size_t gpu_memory_initial_free_bytes;
+    size_t gpu_memory_min_free_bytes;
+    size_t gpu_memory_reserve_bytes;
+    size_t scratch_bytes;
+    size_t transient_bytes_peak;
+    uint64_t transient_uploads;
+    uint64_t memory_pressure_evictions;
+    uint64_t device_free_failures;
+    uint64_t device_accounting_errors;
+    uint64_t bf16_hits;
+    uint64_t bf16_misses;
+    uint64_t bf16_evictions;
+    uint64_t ejwf_hits;
+    uint64_t ejwf_misses;
+    uint64_t ejwf_evictions;
+    uint64_t ejwf_mxfp4_hits;
+    uint64_t ejwf_mxfp4_misses;
+    uint64_t ejwf_mxfp4_evictions;
+    uint64_t ejwf_mxfp4_factor_upload_calls;
+    uint64_t ejwf_mxfp4_factor_upload_bytes;
+    uint64_t ejwf_mxfp4_decode_launches;
+    uint64_t ejwf_mxfp4_forward_calls;
+    uint64_t ejwf_factor_upload_calls;
+    uint64_t ejwf_factor_upload_bytes;
+    uint64_t ejwf_input_upload_bytes;
+    uint64_t output_head_cache_hits;
+    uint64_t output_head_uploads;
+    uint64_t output_head_upload_bytes;
+    uint64_t bf16_linear_calls;
+    uint64_t bf16_kernel_launches;
+    uint64_t bf16_input_upload_bytes;
+    uint64_t bf16_output_download_bytes;
+    uint64_t bf16_weight_upload_calls;
+    uint64_t bf16_weight_upload_bytes;
+    uint64_t ejwf_forward_calls;
+    uint64_t ejwf_kernel_launches;
+    uint64_t output_head_gemm_launches;
+    uint64_t output_head_reduce_launches;
+    uint64_t output_head_input_upload_bytes;
+    uint64_t output_head_result_download_bytes;
+} ergo_compute_backend_stats_t;
+
+typedef int (*ergo_output_weight_chunk_reader_t)(
+    void *reader_user, size_t first_vocab, size_t chunk_rows,
+    uint16_t *weights_bf16, size_t capacity_elements);
+
+typedef struct {
+    void *user;
+    int (*bf16_weight_cache_pin)(void *user,
+                       const ergo_compute_weight_key_t *key,
+                       size_t input_width, size_t output_width,
+                       int weight_layout);
+    int (*bf16_weight_cache_unpin)(void *user,
+                       const ergo_compute_weight_key_t *key,
+                       size_t input_width, size_t output_width,
+                       int weight_layout);
+    int (*ejwf_factor_cache_pin)(void *user, const ergo_ejwf_header_t *header);
+    int (*ejwf_factor_cache_unpin)(void *user, const ergo_ejwf_header_t *header);
+    int (*ejwf_mxfp4_factor_cache_pin)(
+        void *user, const ergo_ejwf_mxfp4_header_t *header);
+    int (*ejwf_mxfp4_factor_cache_unpin)(
+        void *user, const ergo_ejwf_mxfp4_header_t *header);
+    /* Decode a packed expert into the bounded cache and keep it pinned until
+     * the caller releases it with ejwf_mxfp4_factor_cache_unpin. */
+    int (*ejwf_mxfp4_factor_cache_stage)(
+        void *user, const ergo_ejwf_mxfp4_view_t *view);
+    int (*bf16_linear)(void *user, const ergo_compute_weight_key_t *key,
+                       const uint16_t *input_bf16, size_t rows,
+                       size_t input_width, const uint16_t *weights_bf16,
+                       size_t output_width, int weight_layout,
+                       uint16_t *output_bf16);
+    int (*bf16_output_logits)(
+        void *user, const ergo_compute_weight_key_t *key,
+        const float *normalized_input_f32, size_t rows, size_t hidden_size,
+        size_t vocab_size, ergo_output_weight_chunk_reader_t read_weights,
+        void *reader_user, const int64_t *target_ids,
+        uint32_t *top1_ids, float *top1_logits, float *target_logits,
+        float *logsumexp, uint8_t *target_valid);
+    int (*ejwf_factor_forward)(void *user, const ergo_ejwf_view_t *view,
+                               const uint16_t *inputs_bf16, size_t rows,
+                               float *outputs, size_t output_capacity);
+    int (*ejwf_mxfp4_factor_forward)(
+        void *user, const ergo_ejwf_mxfp4_view_t *view,
+        const uint16_t *inputs_bf16, size_t rows,
+        float *outputs, size_t output_capacity);
+    int (*get_stats)(void *user, ergo_compute_backend_stats_t *out);
+} ergo_compute_backend_t;
+
+#ifdef __cplusplus
+}
+#endif
+#endif
