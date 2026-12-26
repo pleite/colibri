@@ -55,6 +55,7 @@ typedef struct {
     int32_t free_next;
     uint32_t pin_count;
     uint32_t hit_score;
+    uint64_t last_access_sequence;
     uint8_t persistent;
 } cache_entry_t;
 
@@ -81,6 +82,7 @@ struct ergo_rocm_backend {
     uint64_t ejwf_mxfp4_hits, ejwf_mxfp4_misses, ejwf_mxfp4_evictions;
     uint64_t ejwf_mxfp4_factor_upload_calls, ejwf_mxfp4_factor_upload_bytes;
     uint64_t ejwf_mxfp4_decode_launches, ejwf_mxfp4_forward_calls;
+    uint64_t ejwf_mxfp4_reuse_distance_log2[ERGO_MXFP4_REUSE_DISTANCE_BUCKETS];
     uint64_t ejwf_factor_upload_calls;
     uint64_t ejwf_factor_upload_bytes;
     uint64_t ejwf_input_upload_bytes;
@@ -376,15 +378,11 @@ __device__ static float mxfp4_e2m1_value(uint8_t code) {
     return (code & 8u) ? -value : value;
 }
 
-/* Decode low-nibble-first E2M1 values with one E8M0 scale per 32 columns.
- * transpose=1 writes a row-major transpose (A_downT: [rank,hidden] to
- * runtime A_downT: [hidden,rank]). */
-__global__ static void ejwf_mxfp4_decode_kernel(
+/* Decode one linear matrix position. A-downT writes its transpose so the
+ * factor buffer matches the runtime [hidden,rank] layout. */
+__device__ static void ejwf_mxfp4_decode_element(
     const uint8_t *packed, const uint8_t *scales, uint16_t *output,
-    size_t rows, size_t columns, int transpose) {
-    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t count = rows * columns;
-    if (index >= count) return;
+    size_t rows, size_t columns, size_t index, int transpose) {
     const size_t row = index / columns;
     const size_t column = index % columns;
     const uint8_t packed_byte = packed[row * (columns / 2) + column / 2];
@@ -396,6 +394,41 @@ __global__ static void ejwf_mxfp4_decode_kernel(
     const float value = mxfp4_e2m1_value(code) * scale;
     const size_t output_index = transpose ? column * rows + row : index;
     output[output_index] = f32_to_bf16_device(value);
+}
+
+/* Decode the three factor matrices in one launch: up [hidden,rank], shared
+ * [rank,intermediate], and downT [rank,hidden] -> runtime [hidden,rank]. */
+__global__ static void ejwf_mxfp4_decode_fused_kernel(
+    const uint8_t *packed, uint16_t *decoded_up, uint16_t *decoded_down,
+    uint16_t *decoded_shared, size_t hidden, size_t intermediate,
+    size_t rank) {
+    const size_t hidden_rank = hidden * rank;
+    const size_t rank_intermediate = rank * intermediate;
+    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = 2 * hidden_rank + rank_intermediate;
+    if (index >= total) return;
+
+    const size_t up_packed_bytes = hidden_rank / 2;
+    const size_t up_scale_bytes = hidden_rank / ERGO_EJWF_MXFP4_BLOCK_VALUES;
+    const size_t shared_packed_bytes = rank_intermediate / 2;
+    const size_t shared_scale_bytes =
+        rank_intermediate / ERGO_EJWF_MXFP4_BLOCK_VALUES;
+    const size_t down_offset = up_packed_bytes + up_scale_bytes +
+                               shared_packed_bytes + shared_scale_bytes;
+    if (index < hidden_rank) {
+        ejwf_mxfp4_decode_element(packed, packed + up_packed_bytes,
+                decoded_up, hidden, rank, index, 0);
+    } else if (index < hidden_rank + rank_intermediate) {
+        const size_t local = index - hidden_rank;
+        const uint8_t *shared = packed + up_packed_bytes + up_scale_bytes;
+        ejwf_mxfp4_decode_element(shared, shared + shared_packed_bytes,
+                decoded_shared, rank, intermediate, local, 0);
+    } else {
+        const size_t local = index - hidden_rank - rank_intermediate;
+        const uint8_t *down_t = packed + down_offset;
+        ejwf_mxfp4_decode_element(down_t, down_t + up_packed_bytes,
+                decoded_down, rank, hidden, local, 1);
+    }
 }
 
 static int make_device_room(ergo_rocm_backend_t *backend, size_t bytes,
@@ -915,6 +948,18 @@ static int cache_acquire(ergo_rocm_backend_t *backend, const cache_key_t *key,
         cache_decay_hit_scores(backend);
     cache_entry_t *hit_entry = cache_find_ready(backend, key, bytes);
     if (hit_entry) {
+        if (key->kind == CACHE_EJWF_MXFP4) {
+            uint64_t distance =
+                backend->cache_accesses - hit_entry->last_access_sequence;
+            unsigned int bucket = 0;
+            while (distance > 1 &&
+                   bucket + 1 < ERGO_MXFP4_REUSE_DISTANCE_BUCKETS) {
+                distance >>= 1;
+                bucket++;
+            }
+            backend->ejwf_mxfp4_reuse_distance_log2[bucket]++;
+        }
+        hit_entry->last_access_sequence = backend->cache_accesses;
         cache_touch(backend, hit_entry);
         if (hit_entry->hit_score != UINT32_MAX) hit_entry->hit_score++;
         if (key->kind == CACHE_BF16) backend->bf16_hits++;
@@ -961,6 +1006,7 @@ static int cache_acquire(ergo_rocm_backend_t *backend, const cache_key_t *key,
     slot->bytes = bytes;
     slot->device_data = device_ptr;
     slot->key = *key;
+    slot->last_access_sequence = backend->cache_accesses;
     cache_hash_insert(backend, slot_index);
     cache_lru_push_front(backend, slot_index);
     backend->cache_entries++;
@@ -1554,16 +1600,9 @@ static int decode_ejwf_mxfp4_factors(
         hipSetDevice(backend->device) != hipSuccess) return -1;
     const ergo_ejwf_mxfp4_header_t *h = &view->header;
     size_t hidden = h->hidden, intermediate = h->intermediate, rank = h->rank;
-    const size_t a_up_packed_bytes = hidden_rank / 2;
-    const size_t a_up_scale_bytes = hidden_rank / 32;
-    const size_t b_shared_packed_bytes = rank_intermediate / 2;
-    const size_t b_shared_scale_bytes = rank_intermediate / 32;
-    const size_t a_down_t_packed_bytes = hidden_rank / 2;
     const unsigned int threads = 256;
-    size_t count = hidden_rank;
-    const uint8_t *packed = NULL, *a_up = NULL, *a_up_scale = NULL;
-    const uint8_t *b_shared = NULL, *b_shared_scale = NULL;
-    const uint8_t *a_down_t = NULL, *a_down_t_scale = NULL;
+    size_t count = 0, blocks = 0;
+    const uint8_t *packed = NULL;
     uint16_t *decoded_up = NULL, *decoded_down = NULL, *decoded_shared = NULL;
     void *packed_device = NULL;
     int launch_in_flight = 0;
@@ -1576,41 +1615,24 @@ static int decode_ejwf_mxfp4_factors(
     backend->ejwf_mxfp4_factor_upload_calls++;
     backend->ejwf_mxfp4_factor_upload_bytes += packed_bytes;
     packed = (const uint8_t *)packed_device;
-    a_up = packed;
-    a_up_scale = a_up + a_up_packed_bytes;
-    b_shared = a_up_scale + a_up_scale_bytes;
-    b_shared_scale = b_shared + b_shared_packed_bytes;
-    a_down_t = b_shared_scale + b_shared_scale_bytes;
-    a_down_t_scale = a_down_t + a_down_t_packed_bytes;
     decoded_up = (uint16_t *)device_factors;
     decoded_down = decoded_up + hidden_rank;
     decoded_shared = decoded_down + hidden_rank;
-    count = hidden_rank;
-    if ((count + threads - 1) / threads > UINT_MAX) goto cleanup;
-    hipLaunchKernelGGL(ejwf_mxfp4_decode_kernel,
-        dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
-        0, 0, a_up, a_up_scale, decoded_up, hidden, rank, 0);
+    if (factor_bytes % sizeof(uint16_t) != 0 ||
+        !checked_mul(hidden_rank, 2, &count) ||
+        !checked_add_size(count, rank_intermediate, &count) ||
+        count != factor_bytes / sizeof(uint16_t) ||
+        count > SIZE_MAX - (threads - 1)) goto cleanup;
+    blocks = (count + threads - 1) / threads;
+    if (blocks > UINT_MAX) goto cleanup;
+    hipLaunchKernelGGL(ejwf_mxfp4_decode_fused_kernel,
+        dim3((unsigned int)blocks), dim3(threads), 0, 0, packed,
+        decoded_up, decoded_down, decoded_shared, hidden, intermediate, rank);
     if (hipGetLastError() != hipSuccess) goto cleanup;
     launch_in_flight = 1;
     backend->ejwf_mxfp4_decode_launches++;
-    count = rank_intermediate;
-    if ((count + threads - 1) / threads > UINT_MAX) goto cleanup;
-    hipLaunchKernelGGL(ejwf_mxfp4_decode_kernel,
-        dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
-        0, 0, b_shared, b_shared_scale, decoded_shared,
-        rank, intermediate, 0);
-    if (hipGetLastError() != hipSuccess) goto cleanup;
-    backend->ejwf_mxfp4_decode_launches++;
-    count = hidden_rank;
-    if ((count + threads - 1) / threads > UINT_MAX) goto cleanup;
-    hipLaunchKernelGGL(ejwf_mxfp4_decode_kernel,
-        dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
-        0, 0, a_down_t, a_down_t_scale, decoded_down,
-        rank, hidden, 1);
-    if (hipGetLastError() != hipSuccess ||
-        hipDeviceSynchronize() != hipSuccess) goto cleanup;
+    if (hipDeviceSynchronize() != hipSuccess) goto cleanup;
     launch_in_flight = 0;
-    backend->ejwf_mxfp4_decode_launches++;
     if (entry) entry->ready = 1;
     result = 0;
 cleanup:
@@ -1618,7 +1640,6 @@ cleanup:
     if (packed_device &&
         free_transient_device(backend, packed_device, packed_bytes) != 0)
         result = -1;
-    (void)factor_bytes;
     return result;
 }
 
@@ -1964,5 +1985,8 @@ extern "C" int ergo_rocm_backend_get_stats(
         .output_head_input_upload_bytes = backend->output_head_input_upload_bytes,
         .output_head_result_download_bytes = backend->output_head_result_download_bytes,
     };
+    memcpy(out->ejwf_mxfp4_reuse_distance_log2,
+           backend->ejwf_mxfp4_reuse_distance_log2,
+           sizeof(out->ejwf_mxfp4_reuse_distance_log2));
     return 0;
 }

@@ -450,39 +450,43 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
     }
 
     uint8_t active_experts[256] = {0};
+    uint32_t route_selections[256] = {0};
     for (size_t route = 0; route < route_count; ++route) {
-        if (route_ids[route] >= shape->experts) goto cleanup;
-        active_experts[route_ids[route]] = 1;
+        uint32_t expert_id = route_ids[route];
+        if (expert_id >= shape->experts) goto cleanup;
+        active_experts[expert_id] = 1;
+        route_selections[expert_id]++;
     }
+    if (layer->record_route_selections)
+        layer->record_route_selections(provider_user, layer->layer_id,
+                                       route_selections, shape->experts);
 
-    /* The complete selected set for these rows is known now. Issue storage
-     * advice for every selected expert first, then stage the set into the GPU
-     * LRU before doing expert math. If the whole set cannot be pinned, release
-     * partial staging and retain the ordinary on-demand path. */
+    /* The selected set for these rows is known. Advise all selected experts,
+     * then keep each successful stage pinned while failed experts use the
+     * normal on-demand path. */
     for (uint32_t expert_id = 0; expert_id < shape->experts; ++expert_id)
         if (active_experts[expert_id] && layer->prefetch_expert)
             (void)layer->prefetch_expert(provider_user, layer->layer_id,
                                          expert_id);
 
     if (layer->stage_expert && layer->release_staged_expert) {
-        int stage_failed = 0;
+        size_t staged_count = 0;
+        size_t on_demand_count = 0;
+        size_t selected_count = 0;
         for (uint32_t expert_id = 0; expert_id < shape->experts; ++expert_id) {
             if (!active_experts[expert_id]) continue;
+            selected_count++;
             if (layer->stage_expert(provider_user, layer->layer_id,
-                                    expert_id) == 1)
+                                    expert_id) == 1) {
                 staged_experts[expert_id] = 1;
-            else
-                stage_failed = 1;
-        }
-        if (stage_failed) {
-            for (uint32_t expert_id = 0; expert_id < shape->experts;
-                 ++expert_id) {
-                if (!staged_experts[expert_id]) continue;
-                layer->release_staged_expert(provider_user, layer->layer_id,
-                                              expert_id);
-                staged_experts[expert_id] = 0;
+                staged_count++;
+            } else {
+                on_demand_count++;
             }
         }
+        if (layer->record_stage_batch)
+            layer->record_stage_batch(provider_user, layer->layer_id,
+                    selected_count, staged_count, on_demand_count, 0);
     }
 
     for (uint32_t expert_id = 0; expert_id < shape->experts; ++expert_id) {

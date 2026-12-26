@@ -53,6 +53,19 @@ typedef struct {
     unsigned cache_stage_calls;
     unsigned cache_stage_releases;
     unsigned stages_before_first_expert_load;
+    unsigned stage_failure_injected;
+    uint32_t stage_failed_expert_id;
+    unsigned staged_expert_pins[EXPERTS];
+    unsigned unstaged_expert_loads;
+    unsigned stage_batches;
+    unsigned stage_partial_batches;
+    unsigned stage_batches_with_fallback;
+    unsigned stage_selected_experts;
+    unsigned stage_retained_experts;
+    unsigned stage_fallback_experts;
+    unsigned stage_batch_rollbacks;
+    uint64_t route_selections[EXPERTS];
+    uint64_t route_selection_total;
     struct {
         uint64_t position;
         int64_t expected;
@@ -102,6 +115,10 @@ static int load_expert(void *opaque, int layer_id, uint32_t expert_id,
                        ergo_moe_expert_weights_t *out) {
     fixture_t *fixture = opaque;
     if (!fixture || !out || layer_id != 1 || expert_id >= EXPERTS) return -1;
+    if (fixture->stage_failure_injected &&
+        expert_id == fixture->stage_failed_expert_id &&
+        fixture->staged_expert_pins[expert_id] == 0)
+        fixture->unstaged_expert_loads++;
     fixture->expert_loads[expert_id]++;
     if (fixture->expert_load_calls_total == 0)
         fixture->stages_before_first_expert_load =
@@ -158,7 +175,13 @@ static void release_expert(void *opaque, ergo_moe_expert_weights_t *weights) {
 static int stage_expert(void *opaque, int layer_id, uint32_t expert_id) {
     fixture_t *fixture = opaque;
     if (!fixture || layer_id != 1 || expert_id >= EXPERTS) return 0;
+    if (!fixture->stage_failure_injected) {
+        fixture->stage_failure_injected = 1;
+        fixture->stage_failed_expert_id = expert_id;
+        return 0;
+    }
     fixture->cache_stage_calls++;
+    fixture->staged_expert_pins[expert_id]++;
     return 1;
 }
 
@@ -166,7 +189,37 @@ static void release_staged_expert(void *opaque, int layer_id,
                                   uint32_t expert_id) {
     fixture_t *fixture = opaque;
     assert(fixture && layer_id == 1 && expert_id < EXPERTS);
+    assert(fixture->staged_expert_pins[expert_id] > 0);
+    fixture->staged_expert_pins[expert_id]--;
     fixture->cache_stage_releases++;
+}
+
+static void record_stage_batch(void *opaque, int layer_id,
+                               size_t selected, size_t staged,
+                               size_t on_demand, int rolled_back) {
+    fixture_t *fixture = opaque;
+    assert(fixture && layer_id == 1);
+    fixture->stage_batches++;
+    fixture->stage_selected_experts += (unsigned)selected;
+    fixture->stage_retained_experts += (unsigned)staged;
+    fixture->stage_fallback_experts += (unsigned)on_demand;
+    if (on_demand) {
+        fixture->stage_batches_with_fallback++;
+        if (staged) fixture->stage_partial_batches++;
+    }
+    if (rolled_back) fixture->stage_batch_rollbacks++;
+}
+
+static void record_route_selections(void *opaque, int layer_id,
+                                    const uint32_t *per_expert_counts,
+                                    size_t expert_count) {
+    fixture_t *fixture = opaque;
+    assert(fixture && layer_id == 1 && per_expert_counts &&
+           expert_count == EXPERTS);
+    for (size_t expert = 0; expert < expert_count; ++expert) {
+        fixture->route_selections[expert] += per_expert_counts[expert];
+        fixture->route_selection_total += per_expert_counts[expert];
+    }
 }
 
 static int load_layer(void *opaque, int layer_id, ergo_model_cpu_layer_t *layer) {
@@ -225,6 +278,8 @@ static int load_layer(void *opaque, int layer_id, ergo_model_cpu_layer_t *layer)
             .prefetch_expert = NULL,
             .stage_expert = stage_expert,
             .release_staged_expert = release_staged_expert,
+            .record_stage_batch = record_stage_batch,
+            .record_route_selections = record_route_selections,
         };
         layer->load_expert = load_expert;
         layer->release_expert = release_expert;
@@ -481,6 +536,7 @@ int main(void) {
     ergo_model_cpu_callbacks_t callbacks = model_callbacks();
     const uint32_t *prompt = ergo_token_fixture_prompt;
     const size_t prompt_count = ERGO_TOKEN_FIXTURE_PROMPT_COUNT;
+    config.chunk_rows = prompt_count;
     const uint32_t *continuation = ergo_token_fixture_continuation;
     const size_t continuation_count = ERGO_TOKEN_FIXTURE_CONTINUATION_COUNT;
     verify_token_ids_hash(prompt, prompt_count, ERGO_TOKEN_FIXTURE_PROMPT_SHA256);
@@ -502,10 +558,10 @@ int main(void) {
     assert(last_greedy == prompt_count);
     assert(fixture.output_count == prompt_count);
     for (size_t layer = 0; layer < LAYERS; ++layer) {
-        assert(layer_trace.calls[layer] == 4);
+        assert(layer_trace.calls[layer] == 1);
         assert(layer_trace.first[layer] == 0 && layer_trace.last[layer] == prompt_count - 1);
         assert(isfinite(layer_trace.checksum[layer]));
-        assert(layer_trace.route_calls[layer] == (layer == 0 ? 0u : 4u));
+        assert(layer_trace.route_calls[layer] == (layer == 0 ? 0u : 1u));
     }
     for (size_t i = 0; i < prompt_count; ++i) {
         assert(fixture.output[i].position == i);
@@ -519,6 +575,17 @@ int main(void) {
     assert(fixture.expert_load_calls_total > 0);
     assert(fixture.stages_before_first_expert_load > 0);
     assert(fixture.cache_stage_calls == fixture.cache_stage_releases);
+    assert(fixture.stage_failure_injected == 1);
+    assert(fixture.unstaged_expert_loads > 0);
+    assert(fixture.stage_batches > 0);
+    assert(fixture.stage_partial_batches > 0);
+    assert(fixture.stage_batches_with_fallback > 0);
+    assert(fixture.stage_selected_experts == fixture.stage_retained_experts +
+                                               fixture.stage_fallback_experts);
+    assert(fixture.stage_batch_rollbacks == 0);
+    assert(fixture.route_selection_total == prompt_count * TOP_K);
+    for (size_t expert = 0; expert < EXPERTS; ++expert)
+        assert(fixture.staged_expert_pins[expert] == 0);
     assert(ergo_model_cpu_prefill(&prefill, prompt, prompt_count, NULL, NULL) != 0);
     assert(prefill.next_position == prompt_count);
 

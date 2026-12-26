@@ -299,6 +299,7 @@ ergo-rocm10-build-compare: $(ERGO_ROCM10_COMPARE_SRCS) tools/ergo_progress_statu
 
 ERGO_VERBOSE_PROGRESS ?= 1
 ERGO_ROCM10_OMP_THREADS ?= 16
+ERGO_ROCM10_PREFILL_CHUNK_ROWS ?= 52
 ergo-rocm10-run-compare: ergo-rocm10-build-compare
 	@test -n "$(MODEL_DIR)" -a -n "$(OVERLAY_DIR)" -a -n "$(REPORT_PATH)" || { echo "set MODEL_DIR, OVERLAY_DIR and REPORT_PATH" >&2; exit 2; }
 	$(ERGO_ROCM10_ENV) ERGO_VERBOSE_PROGRESS=$(ERGO_VERBOSE_PROGRESS) HIP_VISIBLE_DEVICES=0 "$(ERGO_ROCM10_COMPARE_BIN)" "$(MODEL_DIR)" "$(OVERLAY_DIR)" "$(REPORT_PATH)"
@@ -307,7 +308,7 @@ ergo-rocm10-build-mxfp4: $(ERGO_ROCM10_MXFP4_SRCS) tools/ergo_progress_status.h 
 	@test -x "$(ERGO_ROCM10_HIPCC)" || { echo "ROCm 10.2 hipcc not found: set ERGO_ROCM10_VENV or ERGO_ROCM10_HIPCC" >&2; exit 2; }
 	@set -e; d="$(ERGO_ROCM10_BUILD_DIR)"; mkdir -p "$$d"; \
 	for src in $(ERGO_ROCM10_MXFP4_SRCS); do obj=$$(basename "$$src" .c); \
-	  $(CC) $(CFLAGS) -fPIC -DERGO_USE_ROCM -DPREFIX_LAYERS=64 -I. -Iergo -Iergo/formats -Itests -c "$$src" -o "$$d/$$obj.o"; \
+	  $(CC) $(CFLAGS) -fPIC -DERGO_USE_ROCM -DERGO_PREFILL_CHUNK_ROWS=$(ERGO_ROCM10_PREFILL_CHUNK_ROWS) -DPREFIX_LAYERS=64 -I. -Iergo -Iergo/formats -Itests -c "$$src" -o "$$d/$$obj.o"; \
 	done
 	$(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 -I. -c ergo/rocm_linear.hip -o "$(ERGO_ROCM10_BUILD_DIR)/rocm_linear.o"
 	$(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 \

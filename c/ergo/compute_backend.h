@@ -17,6 +17,8 @@ enum {
     ERGO_COMPUTE_WEIGHT_INPUT_MAJOR = 1
 };
 
+enum { ERGO_MXFP4_REUSE_DISTANCE_BUCKETS = 16 };
+
 typedef enum {
     ERGO_COMPUTE_TENSOR_ATTN_QKV = 1,
     ERGO_COMPUTE_TENSOR_ATTN_OUT = 2,
@@ -71,6 +73,7 @@ typedef struct {
     uint64_t ejwf_mxfp4_factor_upload_bytes;
     uint64_t ejwf_mxfp4_decode_launches;
     uint64_t ejwf_mxfp4_forward_calls;
+    uint64_t ejwf_mxfp4_reuse_distance_log2[ERGO_MXFP4_REUSE_DISTANCE_BUCKETS];
     uint64_t ejwf_factor_upload_calls;
     uint64_t ejwf_factor_upload_bytes;
     uint64_t ejwf_input_upload_bytes;

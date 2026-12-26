@@ -963,12 +963,19 @@ static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
         stats.ejwf_mxfp4_evictions != 2 ||
         stats.ejwf_mxfp4_factor_upload_calls != 3 ||
         stats.ejwf_mxfp4_factor_upload_bytes != 3 * sizeof(payload_a) ||
-        stats.ejwf_mxfp4_decode_launches != 9 ||
+        stats.ejwf_mxfp4_decode_launches != 3 ||
         stats.ejwf_mxfp4_forward_calls != 4 ||
         stats.transient_bytes_current != 0 ||
         stats.device_bytes_current != stats.current_bytes + stats.scratch_bytes) {
         ergo_rocm_backend_destroy(backend);
         return -3;
+    }
+    uint64_t reuse_hits = 0;
+    for (size_t i = 0; i < ERGO_MXFP4_REUSE_DISTANCE_BUCKETS; ++i)
+        reuse_hits += stats.ejwf_mxfp4_reuse_distance_log2[i];
+    if (reuse_hits != stats.ejwf_mxfp4_hits) {
+        ergo_rocm_backend_destroy(backend);
+        return -4;
     }
     ergo_rocm_backend_destroy(backend);
     puts("ROCm EJWF-MXFP4 decode, cache hit, pinned eviction, reload, and accounting fixtures passed");
@@ -1006,6 +1013,7 @@ static int test_mxfp4_stage_ahead(const uint8_t config_sha256[32],
     ergo_compute_backend_t api = ergo_rocm_backend_interface(backend);
     ergo_compute_backend_stats_t stats;
     int result = -1;
+    uint64_t reuse_hits = 0;
     if (!api.ejwf_mxfp4_factor_cache_stage ||
         !api.ejwf_mxfp4_factor_cache_unpin ||
         api.ejwf_mxfp4_factor_cache_stage(api.user, &view_a) != 0 ||
@@ -1022,8 +1030,11 @@ static int test_mxfp4_stage_ahead(const uint8_t config_sha256[32],
         stats.ejwf_mxfp4_misses != 3 || stats.ejwf_mxfp4_hits != 2 ||
         stats.ejwf_mxfp4_evictions != 0 ||
         stats.ejwf_mxfp4_factor_upload_calls != 2 ||
-        stats.ejwf_mxfp4_decode_launches != 6 ||
+        stats.ejwf_mxfp4_decode_launches != 2 ||
         stats.transient_bytes_current != 0) goto cleanup;
+    for (size_t i = 0; i < ERGO_MXFP4_REUSE_DISTANCE_BUCKETS; ++i)
+        reuse_hits += stats.ejwf_mxfp4_reuse_distance_log2[i];
+    if (reuse_hits != stats.ejwf_mxfp4_hits) goto cleanup;
     result = 0;
 cleanup:
     ergo_rocm_backend_destroy(backend);

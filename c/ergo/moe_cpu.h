@@ -43,6 +43,14 @@ typedef struct {
     int (*stage_expert)(void *user, int layer_id, uint32_t expert_id);
     void (*release_staged_expert)(void *user, int layer_id,
                                   uint32_t expert_id);
+    void (*record_stage_batch)(void *user, int layer_id,
+                              size_t selected_experts,
+                              size_t staged_experts,
+                              size_t on_demand_experts,
+                              int rolled_back);
+    void (*record_route_selections)(void *user, int layer_id,
+                                    const uint32_t *per_expert_counts,
+                                    size_t expert_count);
 } ergo_moe_layer_weights_t;
 
 typedef enum {
