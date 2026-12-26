@@ -1,3 +1,6 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "rocm_linear.h"
 
 #include <hip/hip_runtime.h>
@@ -6,6 +9,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+static uint64_t host_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t host_elapsed_ns(uint64_t start, uint64_t end) {
+    return end >= start ? end - start : 0;
+}
 
 #define ERGO_ROCM_CACHE_ENTRIES 4096
 #define ERGO_ROCM_CACHE_BUCKETS 8192
@@ -82,6 +96,17 @@ struct ergo_rocm_backend {
     uint64_t ejwf_mxfp4_hits, ejwf_mxfp4_misses, ejwf_mxfp4_evictions;
     uint64_t ejwf_mxfp4_factor_upload_calls, ejwf_mxfp4_factor_upload_bytes;
     uint64_t ejwf_mxfp4_decode_launches, ejwf_mxfp4_forward_calls;
+    uint64_t ejwf_mxfp4_packed_h2d_ns, ejwf_mxfp4_packed_h2d_calls;
+    uint64_t ejwf_mxfp4_packed_h2d_bytes;
+    uint64_t ejwf_mxfp4_decode_wait_ns, ejwf_mxfp4_decode_wait_calls;
+    uint64_t ejwf_mxfp4_forward_input_copy_ns;
+    uint64_t ejwf_mxfp4_forward_input_copy_calls;
+    uint64_t ejwf_mxfp4_forward_input_copy_bytes;
+    uint64_t ejwf_mxfp4_forward_kernel_wait_ns;
+    uint64_t ejwf_mxfp4_forward_kernel_wait_calls;
+    uint64_t ejwf_mxfp4_forward_output_copy_ns;
+    uint64_t ejwf_mxfp4_forward_output_copy_calls;
+    uint64_t ejwf_mxfp4_forward_output_copy_bytes;
     uint64_t ejwf_mxfp4_reuse_distance_log2[ERGO_MXFP4_REUSE_DISTANCE_BUCKETS];
     uint64_t ejwf_factor_upload_calls;
     uint64_t ejwf_factor_upload_bytes;
@@ -1607,11 +1632,22 @@ static int decode_ejwf_mxfp4_factors(
     void *packed_device = NULL;
     int launch_in_flight = 0;
     int result = -1;
+    uint64_t packed_copy_start_ns = 0, packed_copy_end_ns = 0;
+    uint64_t decode_wait_start_ns = 0, decode_wait_end_ns = 0;
+    hipError_t packed_copy_status;
+    hipError_t decode_sync_status;
     if (make_device_room(backend, packed_bytes, entry) < 0 ||
         allocate_transient_device(backend, &packed_device, packed_bytes) != 0)
         goto cleanup;
-    if (hipMemcpy(packed_device, view->packed_data, packed_bytes,
-            hipMemcpyHostToDevice) != hipSuccess) goto cleanup;
+    packed_copy_start_ns = host_monotonic_ns();
+    packed_copy_status = hipMemcpy(packed_device, view->packed_data,
+        packed_bytes, hipMemcpyHostToDevice);
+    packed_copy_end_ns = host_monotonic_ns();
+    if (packed_copy_status != hipSuccess) goto cleanup;
+    backend->ejwf_mxfp4_packed_h2d_ns +=
+        host_elapsed_ns(packed_copy_start_ns, packed_copy_end_ns);
+    backend->ejwf_mxfp4_packed_h2d_calls++;
+    backend->ejwf_mxfp4_packed_h2d_bytes += packed_bytes;
     backend->ejwf_mxfp4_factor_upload_calls++;
     backend->ejwf_mxfp4_factor_upload_bytes += packed_bytes;
     packed = (const uint8_t *)packed_device;
@@ -1631,7 +1667,13 @@ static int decode_ejwf_mxfp4_factors(
     if (hipGetLastError() != hipSuccess) goto cleanup;
     launch_in_flight = 1;
     backend->ejwf_mxfp4_decode_launches++;
-    if (hipDeviceSynchronize() != hipSuccess) goto cleanup;
+    decode_wait_start_ns = host_monotonic_ns();
+    decode_sync_status = hipDeviceSynchronize();
+    decode_wait_end_ns = host_monotonic_ns();
+    if (decode_sync_status != hipSuccess) goto cleanup;
+    backend->ejwf_mxfp4_decode_wait_ns +=
+        host_elapsed_ns(decode_wait_start_ns, decode_wait_end_ns);
+    backend->ejwf_mxfp4_decode_wait_calls++;
     launch_in_flight = 0;
     if (entry) entry->ready = 1;
     result = 0;
@@ -1723,6 +1765,12 @@ static int backend_ejwf_mxfp4_factor_forward(
     int entry_temp_pin = 0;
     int launch_in_flight = 0;
     int result = -1;
+    uint64_t input_copy_start_ns = 0, input_copy_end_ns = 0;
+    uint64_t kernel_wait_start_ns = 0, kernel_wait_end_ns = 0;
+    uint64_t output_copy_start_ns = 0, output_copy_end_ns = 0;
+    hipError_t input_copy_status;
+    hipError_t kernel_sync_status;
+    hipError_t output_copy_status;
     if (cache_acquire(backend, &cache_key, factor_bytes, &device_factors,
             &entry, &hit) != 0) goto mxfp4_cleanup;
     if (entry) {
@@ -1746,8 +1794,15 @@ static int backend_ejwf_mxfp4_factor_forward(
         const uint16_t *d_b_shared = d_a_down + hidden_rank;
         const unsigned int threads = 256;
         size_t count = 0;
-        if (hipMemcpy(d_input, inputs_bf16, input_bytes,
-                hipMemcpyHostToDevice) != hipSuccess) goto mxfp4_cleanup;
+        input_copy_start_ns = host_monotonic_ns();
+        input_copy_status = hipMemcpy(d_input, inputs_bf16, input_bytes,
+            hipMemcpyHostToDevice);
+        input_copy_end_ns = host_monotonic_ns();
+        if (input_copy_status != hipSuccess) goto mxfp4_cleanup;
+        backend->ejwf_mxfp4_forward_input_copy_ns +=
+            host_elapsed_ns(input_copy_start_ns, input_copy_end_ns);
+        backend->ejwf_mxfp4_forward_input_copy_calls++;
+        backend->ejwf_mxfp4_forward_input_copy_bytes += input_bytes;
         backend->ejwf_input_upload_bytes += input_bytes;
 
         count = rows * rank;
@@ -1778,12 +1833,25 @@ static int backend_ejwf_mxfp4_factor_forward(
         hipLaunchKernelGGL(ejwf_down_expand_kernel,
             dim3((unsigned int)((count + threads - 1) / threads)), dim3(threads),
             0, 0, d_down_rank, d_a_down, d_output, rows, hidden, rank);
-        if (hipGetLastError() != hipSuccess ||
-            hipDeviceSynchronize() != hipSuccess) goto mxfp4_cleanup;
+        if (hipGetLastError() != hipSuccess) goto mxfp4_cleanup;
+        kernel_wait_start_ns = host_monotonic_ns();
+        kernel_sync_status = hipDeviceSynchronize();
+        kernel_wait_end_ns = host_monotonic_ns();
+        if (kernel_sync_status != hipSuccess) goto mxfp4_cleanup;
+        backend->ejwf_mxfp4_forward_kernel_wait_ns +=
+            host_elapsed_ns(kernel_wait_start_ns, kernel_wait_end_ns);
+        backend->ejwf_mxfp4_forward_kernel_wait_calls++;
         launch_in_flight = 0;
         backend->ejwf_kernel_launches++;
-        if (hipMemcpy(outputs, d_output, output_bytes,
-                hipMemcpyDeviceToHost) != hipSuccess) goto mxfp4_cleanup;
+        output_copy_start_ns = host_monotonic_ns();
+        output_copy_status = hipMemcpy(outputs, d_output, output_bytes,
+            hipMemcpyDeviceToHost);
+        output_copy_end_ns = host_monotonic_ns();
+        if (output_copy_status != hipSuccess) goto mxfp4_cleanup;
+        backend->ejwf_mxfp4_forward_output_copy_ns +=
+            host_elapsed_ns(output_copy_start_ns, output_copy_end_ns);
+        backend->ejwf_mxfp4_forward_output_copy_calls++;
+        backend->ejwf_mxfp4_forward_output_copy_bytes += output_bytes;
     }
     backend->ejwf_mxfp4_forward_calls++;
     result = 0;
@@ -1966,6 +2034,27 @@ extern "C" int ergo_rocm_backend_get_stats(
             backend->ejwf_mxfp4_factor_upload_bytes,
         .ejwf_mxfp4_decode_launches = backend->ejwf_mxfp4_decode_launches,
         .ejwf_mxfp4_forward_calls = backend->ejwf_mxfp4_forward_calls,
+        .ejwf_mxfp4_packed_h2d_ns = backend->ejwf_mxfp4_packed_h2d_ns,
+        .ejwf_mxfp4_packed_h2d_calls = backend->ejwf_mxfp4_packed_h2d_calls,
+        .ejwf_mxfp4_packed_h2d_bytes = backend->ejwf_mxfp4_packed_h2d_bytes,
+        .ejwf_mxfp4_decode_wait_ns = backend->ejwf_mxfp4_decode_wait_ns,
+        .ejwf_mxfp4_decode_wait_calls = backend->ejwf_mxfp4_decode_wait_calls,
+        .ejwf_mxfp4_forward_input_copy_ns =
+            backend->ejwf_mxfp4_forward_input_copy_ns,
+        .ejwf_mxfp4_forward_input_copy_calls =
+            backend->ejwf_mxfp4_forward_input_copy_calls,
+        .ejwf_mxfp4_forward_input_copy_bytes =
+            backend->ejwf_mxfp4_forward_input_copy_bytes,
+        .ejwf_mxfp4_forward_kernel_wait_ns =
+            backend->ejwf_mxfp4_forward_kernel_wait_ns,
+        .ejwf_mxfp4_forward_kernel_wait_calls =
+            backend->ejwf_mxfp4_forward_kernel_wait_calls,
+        .ejwf_mxfp4_forward_output_copy_ns =
+            backend->ejwf_mxfp4_forward_output_copy_ns,
+        .ejwf_mxfp4_forward_output_copy_calls =
+            backend->ejwf_mxfp4_forward_output_copy_calls,
+        .ejwf_mxfp4_forward_output_copy_bytes =
+            backend->ejwf_mxfp4_forward_output_copy_bytes,
         .ejwf_factor_upload_calls = backend->ejwf_factor_upload_calls,
         .ejwf_factor_upload_bytes = backend->ejwf_factor_upload_bytes,
         .ejwf_input_upload_bytes = backend->ejwf_input_upload_bytes,

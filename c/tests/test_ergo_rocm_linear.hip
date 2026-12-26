@@ -965,6 +965,20 @@ static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
         stats.ejwf_mxfp4_factor_upload_bytes != 3 * sizeof(payload_a) ||
         stats.ejwf_mxfp4_decode_launches != 3 ||
         stats.ejwf_mxfp4_forward_calls != 4 ||
+        stats.ejwf_mxfp4_packed_h2d_calls != 3 ||
+        stats.ejwf_mxfp4_packed_h2d_bytes != 3 * sizeof(payload_a) ||
+        stats.ejwf_mxfp4_decode_wait_calls != 3 ||
+        stats.ejwf_mxfp4_forward_input_copy_calls != 4 ||
+        stats.ejwf_mxfp4_forward_input_copy_bytes != 4 * sizeof(input) ||
+        stats.ejwf_mxfp4_forward_kernel_wait_calls != 4 ||
+        stats.ejwf_mxfp4_forward_output_copy_calls != 4 ||
+        stats.ejwf_mxfp4_forward_output_copy_bytes !=
+            4 * 2 * 32 * sizeof(float) ||
+        stats.ejwf_mxfp4_packed_h2d_ns == 0 ||
+        stats.ejwf_mxfp4_decode_wait_ns == 0 ||
+        stats.ejwf_mxfp4_forward_input_copy_ns == 0 ||
+        stats.ejwf_mxfp4_forward_kernel_wait_ns == 0 ||
+        stats.ejwf_mxfp4_forward_output_copy_ns == 0 ||
         stats.transient_bytes_current != 0 ||
         stats.device_bytes_current != stats.current_bytes + stats.scratch_bytes) {
         ergo_rocm_backend_destroy(backend);
@@ -1031,6 +1045,15 @@ static int test_mxfp4_stage_ahead(const uint8_t config_sha256[32],
         stats.ejwf_mxfp4_evictions != 0 ||
         stats.ejwf_mxfp4_factor_upload_calls != 2 ||
         stats.ejwf_mxfp4_decode_launches != 2 ||
+        stats.ejwf_mxfp4_packed_h2d_calls != 2 ||
+        stats.ejwf_mxfp4_packed_h2d_bytes != 2 * sizeof(payload_a) ||
+        stats.ejwf_mxfp4_decode_wait_calls != 2 ||
+        stats.ejwf_mxfp4_forward_input_copy_calls != 2 ||
+        stats.ejwf_mxfp4_forward_input_copy_bytes != 2 * sizeof(input) ||
+        stats.ejwf_mxfp4_forward_kernel_wait_calls != 2 ||
+        stats.ejwf_mxfp4_forward_output_copy_calls != 2 ||
+        stats.ejwf_mxfp4_forward_output_copy_bytes !=
+            2 * 2 * 32 * sizeof(float) ||
         stats.transient_bytes_current != 0) goto cleanup;
     for (size_t i = 0; i < ERGO_MXFP4_REUSE_DISTANCE_BUCKETS; ++i)
         reuse_hits += stats.ejwf_mxfp4_reuse_distance_log2[i];
