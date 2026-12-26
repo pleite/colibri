@@ -507,22 +507,53 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
     if (timing_enabled)
         trace->timing.prefetch_ns = elapsed_ns(prefetch_start_ns, monotonic_ns());
 
-    int stage_enabled = layer->stage_expert && layer->release_staged_expert;
+    int stage_enabled = (layer->stage_experts || layer->stage_expert) &&
+                        layer->release_staged_expert;
     uint64_t stage_start_ns = timing_enabled && stage_enabled
         ? monotonic_ns() : 0;
     if (stage_enabled) {
         size_t staged_count = 0;
         size_t on_demand_count = 0;
         size_t selected_count = 0;
-        for (uint32_t expert_id = 0; expert_id < shape->experts; ++expert_id) {
-            if (!active_experts[expert_id]) continue;
-            selected_count++;
-            if (layer->stage_expert(provider_user, layer->layer_id,
-                                    expert_id) == 1) {
-                staged_experts[expert_id] = 1;
-                staged_count++;
-            } else {
-                on_demand_count++;
+        if (layer->stage_experts) {
+            uint32_t selected_ids[256];
+            uint8_t stage_results[256] = {0};
+            for (uint32_t expert_id = 0; expert_id < shape->experts;
+                 ++expert_id)
+                if (active_experts[expert_id])
+                    selected_ids[selected_count++] = expert_id;
+            for (size_t offset = 0; offset < selected_count;) {
+                size_t batch_count = selected_count - offset;
+                if (batch_count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX)
+                    batch_count = ERGO_EJWF_MXFP4_STAGE_BATCH_MAX;
+                memset(stage_results + offset, 0, batch_count);
+                if (layer->stage_experts(provider_user, layer->layer_id,
+                        selected_ids + offset, batch_count,
+                        stage_results + offset) != 0)
+                    memset(stage_results + offset, 0, batch_count);
+                offset += batch_count;
+            }
+            for (size_t i = 0; i < selected_count; ++i) {
+                uint32_t expert_id = selected_ids[i];
+                if (stage_results[i]) {
+                    staged_experts[expert_id] = 1;
+                    staged_count++;
+                } else {
+                    on_demand_count++;
+                }
+            }
+        } else {
+            for (uint32_t expert_id = 0; expert_id < shape->experts;
+                 ++expert_id) {
+                if (!active_experts[expert_id]) continue;
+                selected_count++;
+                if (layer->stage_expert(provider_user, layer->layer_id,
+                                        expert_id) == 1) {
+                    staged_experts[expert_id] = 1;
+                    staged_count++;
+                } else {
+                    on_demand_count++;
+                }
             }
         }
         if (layer->record_stage_batch)

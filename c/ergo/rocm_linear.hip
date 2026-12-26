@@ -456,6 +456,48 @@ __global__ static void ejwf_mxfp4_decode_fused_kernel(
     }
 }
 
+/* Decode several same-shape experts with one launch. The packed records are
+ * contiguous; decoded targets are independent cache-entry allocations. */
+__global__ static void ejwf_mxfp4_decode_batch_kernel(
+    const uint8_t *packed_batch, uint16_t *const *decoded_targets,
+    size_t packed_bytes, size_t hidden, size_t intermediate, size_t rank,
+    size_t batch_count) {
+    const size_t hidden_rank = hidden * rank;
+    const size_t rank_intermediate = rank * intermediate;
+    const size_t per_expert = 2 * hidden_rank + rank_intermediate;
+    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = batch_count * per_expert;
+    if (index >= total) return;
+    const size_t expert = index / per_expert;
+    const size_t local = index % per_expert;
+    const uint8_t *packed = packed_batch + expert * packed_bytes;
+    uint16_t *decoded = decoded_targets[expert];
+    uint16_t *decoded_up = decoded;
+    uint16_t *decoded_down = decoded_up + hidden_rank;
+    uint16_t *decoded_shared = decoded_down + hidden_rank;
+    const size_t up_packed_bytes = hidden_rank / 2;
+    const size_t up_scale_bytes = hidden_rank / ERGO_EJWF_MXFP4_BLOCK_VALUES;
+    const size_t shared_packed_bytes = rank_intermediate / 2;
+    const size_t shared_scale_bytes =
+        rank_intermediate / ERGO_EJWF_MXFP4_BLOCK_VALUES;
+    const size_t down_offset = up_packed_bytes + up_scale_bytes +
+                               shared_packed_bytes + shared_scale_bytes;
+    if (local < hidden_rank) {
+        ejwf_mxfp4_decode_element(packed, packed + up_packed_bytes,
+            decoded_up, hidden, rank, local, 0);
+    } else if (local < hidden_rank + rank_intermediate) {
+        const size_t shared_index = local - hidden_rank;
+        const uint8_t *shared = packed + up_packed_bytes + up_scale_bytes;
+        ejwf_mxfp4_decode_element(shared, shared + shared_packed_bytes,
+            decoded_shared, rank, intermediate, shared_index, 0);
+    } else {
+        const size_t down_index = local - hidden_rank - rank_intermediate;
+        const uint8_t *down_t = packed + down_offset;
+        ejwf_mxfp4_decode_element(down_t, down_t + up_packed_bytes,
+            decoded_down, rank, hidden, down_index, 1);
+    }
+}
+
 static int make_device_room(ergo_rocm_backend_t *backend, size_t bytes,
                             cache_entry_t *protected_entry);
 static int sample_device_memory(ergo_rocm_backend_t *backend);
@@ -1719,6 +1761,220 @@ static int backend_ejwf_mxfp4_factor_cache_stage(
     return 0;
 }
 
+static int backend_ejwf_mxfp4_factor_cache_stage_batch(
+    void *user, const ergo_ejwf_mxfp4_view_t *views, size_t count,
+    ergo_mxfp4_stage_result_t *results) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    if (!backend || !views || !results || count == 0 ||
+        count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX) return -1;
+    for (size_t i = 0; i < count; ++i)
+        results[i] = ERGO_MXFP4_STAGE_NOT_STAGED;
+    if (hipSetDevice(backend->device) != hipSuccess) {
+        for (size_t i = 0; i < count; ++i)
+            results[i] = ERGO_MXFP4_STAGE_FAILED_DEVICE;
+        return 0;
+    }
+
+    cache_entry_t *pending_entries[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {};
+    size_t pending_indices[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {};
+    uint16_t *target_ptrs[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {};
+    size_t pending_count = 0;
+    size_t packed_bytes = 0, factor_bytes = 0;
+    size_t hidden_rank = 0, rank_intermediate = 0;
+    size_t hidden = 0, intermediate = 0, rank = 0;
+
+    for (size_t i = 0; i < count; ++i) {
+        const ergo_ejwf_mxfp4_view_t *view = &views[i];
+        cache_key_t cache_key;
+        size_t current_packed_bytes = 0, current_factor_bytes = 0;
+        size_t current_hidden_rank = 0, current_rank_intermediate = 0;
+        if (!view->packed_data ||
+            !make_ejwf_mxfp4_cache_key(backend, &view->header, &cache_key,
+                &current_packed_bytes, &current_factor_bytes) ||
+            view->packed_bytes != current_packed_bytes ||
+            !checked_mul(view->header.hidden, view->header.rank,
+                         &current_hidden_rank) ||
+            !checked_mul(view->header.rank, view->header.intermediate,
+                         &current_rank_intermediate)) {
+            results[i] = ERGO_MXFP4_STAGE_FAILED_INVALID;
+            continue;
+        }
+        if (packed_bytes == 0) {
+            packed_bytes = current_packed_bytes;
+            factor_bytes = current_factor_bytes;
+            hidden_rank = current_hidden_rank;
+            rank_intermediate = current_rank_intermediate;
+            hidden = view->header.hidden;
+            intermediate = view->header.intermediate;
+            rank = view->header.rank;
+        } else if (packed_bytes != current_packed_bytes ||
+                   factor_bytes != current_factor_bytes ||
+                   hidden_rank != current_hidden_rank ||
+                   rank_intermediate != current_rank_intermediate ||
+                   hidden != view->header.hidden ||
+                   intermediate != view->header.intermediate ||
+                   rank != view->header.rank) {
+            results[i] = ERGO_MXFP4_STAGE_FAILED_INVALID;
+            continue;
+        }
+
+        int duplicate_key = 0;
+        for (size_t j = 0; j < i; ++j)
+            if (views[j].header.layer == view->header.layer &&
+                views[j].header.expert_id == view->header.expert_id) {
+                duplicate_key = 1;
+                break;
+            }
+        if (duplicate_key) {
+            results[i] = ERGO_MXFP4_STAGE_FAILED_INVALID;
+            continue;
+        }
+
+        void *device_factors = NULL;
+        cache_entry_t *entry = NULL;
+        int hit = 0;
+        if (cache_acquire(backend, &cache_key, current_factor_bytes,
+                &device_factors, &entry, &hit) != 0) {
+            results[i] = ERGO_MXFP4_STAGE_FAILED_CACHE;
+            continue;
+        }
+        if (!entry) {
+            if (device_factors)
+                (void)free_transient_device(backend, device_factors,
+                                            current_factor_bytes);
+            results[i] = ERGO_MXFP4_STAGE_FAILED_CACHE;
+            continue;
+        }
+        if (entry->pin_count == UINT32_MAX) {
+            if (!hit && !entry->ready) (void)cache_remove_entry(backend, entry);
+            results[i] = ERGO_MXFP4_STAGE_FAILED_CACHE;
+            continue;
+        }
+        entry->pin_count++;
+        if (hit) {
+            results[i] = ERGO_MXFP4_STAGE_CACHE_HIT;
+            continue;
+        }
+        pending_entries[pending_count] = entry;
+        pending_indices[pending_count] = i;
+        target_ptrs[pending_count] = (uint16_t *)device_factors;
+        pending_count++;
+    }
+
+    if (pending_count == 0) return 0;
+    size_t pointer_bytes = 0, packed_total_bytes = 0, staging_bytes = 0;
+    size_t per_expert_elements = 0, total_elements = 0, blocks = 0;
+    const unsigned int threads = 256;
+    uint8_t *host_staging = NULL;
+    void *device_staging = NULL;
+    int stage_ok = 1, launch_in_flight = 0;
+    ergo_mxfp4_stage_result_t batch_failure =
+        ERGO_MXFP4_STAGE_FAILED_DEVICE;
+    hipError_t copy_status = hipSuccess, launch_status = hipSuccess;
+    hipError_t sync_status = hipSuccess;
+    uint64_t copy_start_ns = 0, copy_end_ns = 0;
+    uint64_t wait_start_ns = 0, wait_end_ns = 0;
+
+    if (!checked_mul(pending_count, sizeof(uint16_t *), &pointer_bytes) ||
+        !checked_mul(pending_count, packed_bytes, &packed_total_bytes) ||
+        !checked_add_size(pointer_bytes, packed_total_bytes, &staging_bytes) ||
+        !checked_mul(hidden_rank, 2, &per_expert_elements) ||
+        !checked_add_size(per_expert_elements, rank_intermediate,
+                          &per_expert_elements) ||
+        !checked_mul(pending_count, per_expert_elements, &total_elements) ||
+        total_elements > SIZE_MAX - (threads - 1)) {
+        stage_ok = 0;
+        batch_failure = ERGO_MXFP4_STAGE_FAILED_INVALID;
+    }
+    if (stage_ok) {
+        blocks = (total_elements + threads - 1) / threads;
+        if (blocks > UINT_MAX) {
+            stage_ok = 0;
+            batch_failure = ERGO_MXFP4_STAGE_FAILED_INVALID;
+        }
+    }
+    if (stage_ok) {
+        host_staging = (uint8_t *)malloc(staging_bytes);
+        if (!host_staging) stage_ok = 0;
+    }
+    if (stage_ok) {
+        memcpy(host_staging, target_ptrs, pointer_bytes);
+        uint8_t *packed_destination = host_staging + pointer_bytes;
+        for (size_t i = 0; i < pending_count; ++i)
+            memcpy(packed_destination + i * packed_bytes,
+                   views[pending_indices[i]].packed_data, packed_bytes);
+        if (make_device_room(backend, staging_bytes, NULL) < 0) {
+            stage_ok = 0;
+            batch_failure = ERGO_MXFP4_STAGE_FAILED_CACHE;
+        } else if (allocate_transient_device(backend, &device_staging,
+                                             staging_bytes) != 0) {
+            stage_ok = 0;
+            batch_failure = ERGO_MXFP4_STAGE_FAILED_DEVICE;
+        }
+    }
+    if (stage_ok) {
+        copy_start_ns = host_monotonic_ns();
+        copy_status = hipMemcpy(device_staging, host_staging, staging_bytes,
+                                hipMemcpyHostToDevice);
+        copy_end_ns = host_monotonic_ns();
+        if (copy_status != hipSuccess) {
+            stage_ok = 0;
+        } else {
+            backend->ejwf_mxfp4_packed_h2d_ns +=
+                host_elapsed_ns(copy_start_ns, copy_end_ns);
+            backend->ejwf_mxfp4_packed_h2d_calls++;
+            backend->ejwf_mxfp4_packed_h2d_bytes += packed_total_bytes;
+            backend->ejwf_mxfp4_factor_upload_calls += pending_count;
+            backend->ejwf_mxfp4_factor_upload_bytes += packed_total_bytes;
+        }
+    }
+    if (stage_ok) {
+        const uint16_t *const *device_targets =
+            (const uint16_t *const *)device_staging;
+        const uint8_t *device_packed =
+            (const uint8_t *)device_staging + pointer_bytes;
+        hipLaunchKernelGGL(ejwf_mxfp4_decode_batch_kernel,
+            dim3((unsigned int)blocks), dim3(threads), 0, 0,
+            device_packed, (uint16_t *const *)device_targets, packed_bytes,
+            hidden, intermediate, rank, pending_count);
+        launch_status = hipGetLastError();
+        if (launch_status != hipSuccess) {
+            stage_ok = 0;
+        } else {
+            launch_in_flight = 1;
+            backend->ejwf_mxfp4_decode_launches++;
+            wait_start_ns = host_monotonic_ns();
+            sync_status = hipDeviceSynchronize();
+            wait_end_ns = host_monotonic_ns();
+            if (sync_status != hipSuccess) {
+                stage_ok = 0;
+            } else {
+                launch_in_flight = 0;
+                backend->ejwf_mxfp4_decode_wait_ns +=
+                    host_elapsed_ns(wait_start_ns, wait_end_ns);
+                backend->ejwf_mxfp4_decode_wait_calls++;
+                for (size_t i = 0; i < pending_count; ++i) {
+                    pending_entries[i]->ready = 1;
+                    results[pending_indices[i]] = ERGO_MXFP4_STAGE_STAGED;
+                }
+            }
+        }
+    }
+    if (launch_in_flight) (void)hipDeviceSynchronize();
+    if (device_staging)
+        (void)free_transient_device(backend, device_staging, staging_bytes);
+    free(host_staging);
+    if (!stage_ok) {
+        for (size_t i = 0; i < pending_count; ++i) {
+            cache_entry_t *entry = pending_entries[i];
+            if (entry->pin_count > 0) entry->pin_count--;
+            if (!entry->ready) (void)cache_remove_entry(backend, entry);
+            results[pending_indices[i]] = batch_failure;
+        }
+    }
+    return 0;
+}
+
 static int backend_ejwf_mxfp4_factor_forward(
     void *user, const ergo_ejwf_mxfp4_view_t *view,
     const uint16_t *inputs_bf16, size_t rows, float *outputs,
@@ -1976,6 +2232,8 @@ extern "C" ergo_compute_backend_t ergo_rocm_backend_interface(
         api.ejwf_mxfp4_factor_cache_pin = backend_ejwf_mxfp4_cache_pin;
         api.ejwf_mxfp4_factor_cache_unpin = backend_ejwf_mxfp4_cache_unpin;
         api.ejwf_mxfp4_factor_cache_stage = backend_ejwf_mxfp4_factor_cache_stage;
+        api.ejwf_mxfp4_factor_cache_stage_batch =
+            backend_ejwf_mxfp4_factor_cache_stage_batch;
         api.bf16_linear = backend_bf16_linear;
         api.bf16_output_logits = backend_bf16_output_logits;
         api.ejwf_factor_forward = backend_ejwf_factor_forward;

@@ -1026,13 +1026,22 @@ static int test_mxfp4_stage_ahead(const uint8_t config_sha256[32],
     if (!backend) return -1;
     ergo_compute_backend_t api = ergo_rocm_backend_interface(backend);
     ergo_compute_backend_stats_t stats;
+    ergo_ejwf_mxfp4_view_t stage_views[3] = {view_a, view_b, view_c};
+    ergo_mxfp4_stage_result_t stage_results[3] = {
+        ERGO_MXFP4_STAGE_NOT_STAGED,
+        ERGO_MXFP4_STAGE_NOT_STAGED,
+        ERGO_MXFP4_STAGE_NOT_STAGED,
+    };
     int result = -1;
     uint64_t reuse_hits = 0;
-    if (!api.ejwf_mxfp4_factor_cache_stage ||
+    if (!api.ejwf_mxfp4_factor_cache_stage_batch ||
+        !api.ejwf_mxfp4_factor_cache_stage ||
         !api.ejwf_mxfp4_factor_cache_unpin ||
-        api.ejwf_mxfp4_factor_cache_stage(api.user, &view_a) != 0 ||
-        api.ejwf_mxfp4_factor_cache_stage(api.user, &view_b) != 0 ||
-        api.ejwf_mxfp4_factor_cache_stage(api.user, &view_c) == 0 ||
+        api.ejwf_mxfp4_factor_cache_stage_batch(api.user,
+            stage_views, 3, stage_results) != 0 ||
+        stage_results[0] != ERGO_MXFP4_STAGE_STAGED ||
+        stage_results[1] != ERGO_MXFP4_STAGE_STAGED ||
+        stage_results[2] != ERGO_MXFP4_STAGE_FAILED_CACHE ||
         run_mxfp4_header_cache_hit_compare(&api, &view_a, &header_a,
             input, 2) != 0 ||
         run_mxfp4_header_cache_hit_compare(&api, &view_b, &header_b,
@@ -1044,20 +1053,25 @@ static int test_mxfp4_stage_ahead(const uint8_t config_sha256[32],
         stats.ejwf_mxfp4_misses != 3 || stats.ejwf_mxfp4_hits != 2 ||
         stats.ejwf_mxfp4_evictions != 0 ||
         stats.ejwf_mxfp4_factor_upload_calls != 2 ||
-        stats.ejwf_mxfp4_decode_launches != 2 ||
-        stats.ejwf_mxfp4_packed_h2d_calls != 2 ||
+        stats.ejwf_mxfp4_decode_launches != 1 ||
+        stats.ejwf_mxfp4_packed_h2d_calls != 1 ||
         stats.ejwf_mxfp4_packed_h2d_bytes != 2 * sizeof(payload_a) ||
-        stats.ejwf_mxfp4_decode_wait_calls != 2 ||
+        stats.ejwf_mxfp4_decode_wait_calls != 1 ||
         stats.ejwf_mxfp4_forward_input_copy_calls != 2 ||
         stats.ejwf_mxfp4_forward_input_copy_bytes != 2 * sizeof(input) ||
         stats.ejwf_mxfp4_forward_kernel_wait_calls != 2 ||
         stats.ejwf_mxfp4_forward_output_copy_calls != 2 ||
         stats.ejwf_mxfp4_forward_output_copy_bytes !=
             2 * 2 * 32 * sizeof(float) ||
+        stats.ejwf_mxfp4_packed_h2d_ns == 0 ||
+        stats.ejwf_mxfp4_decode_wait_ns == 0 ||
         stats.transient_bytes_current != 0) goto cleanup;
     for (size_t i = 0; i < ERGO_MXFP4_REUSE_DISTANCE_BUCKETS; ++i)
         reuse_hits += stats.ejwf_mxfp4_reuse_distance_log2[i];
-    if (reuse_hits != stats.ejwf_mxfp4_hits) goto cleanup;
+    if (reuse_hits != stats.ejwf_mxfp4_hits ||
+        api.ejwf_mxfp4_factor_cache_stage(api.user, &view_c) != 0 ||
+        api.ejwf_mxfp4_factor_cache_unpin(api.user, &view_c.header) != 0)
+        goto cleanup;
     result = 0;
 cleanup:
     ergo_rocm_backend_destroy(backend);

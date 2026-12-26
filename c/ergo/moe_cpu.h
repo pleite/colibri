@@ -56,6 +56,10 @@ typedef struct {
     int (*prefetch_expert)(void *user, int layer_id, uint32_t expert_id);
     /* Returns 1 when the selected expert is staged and pinned. */
     int (*stage_expert)(void *user, int layer_id, uint32_t expert_id);
+    /* Optional bounded batch variant; staged[i]=1 only for pinned successes.
+     * A nonzero return must retain no pins for this batch. */
+    int (*stage_experts)(void *user, int layer_id, const uint32_t *expert_ids,
+                         size_t count, uint8_t *staged);
     void (*release_staged_expert)(void *user, int layer_id,
                                   uint32_t expert_id);
     void (*record_stage_batch)(void *user, int layer_id,

@@ -17,6 +17,7 @@ typedef struct {
     unsigned prefetches[E];
     unsigned stages[E];
     unsigned stage_releases[E];
+    unsigned stage_batch_calls;
     int fail_expert;
 } fixture_provider_t;
 
@@ -67,6 +68,21 @@ static int record_stage(void *opaque, int layer, uint32_t expert_id) {
     if (layer != 1 || expert_id >= E) return -1;
     provider->stages[expert_id]++;
     return 1;
+}
+
+static int record_stage_experts(void *opaque, int layer,
+                                const uint32_t *expert_ids, size_t count,
+                                uint8_t *staged) {
+    fixture_provider_t *provider = opaque;
+    if (layer != 1 || !expert_ids || !staged ||
+        count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX) return -1;
+    provider->stage_batch_calls++;
+    for (size_t i = 0; i < count; ++i) {
+        if (expert_ids[i] >= E) return -1;
+        provider->stages[expert_ids[i]]++;
+        staged[i] = 1;
+    }
+    return 0;
 }
 
 static void record_stage_release(void *opaque, int layer, uint32_t expert_id) {
@@ -254,7 +270,160 @@ static void reference_forward(const ergo_moe_layer_weights_t *layer,
     }
 }
 
+enum { BATCH_STAGE_EXPERTS = 9, BATCH_STAGE_HIDDEN = 9 };
+
+typedef struct {
+    ergo_moe_expert_weights_t experts[BATCH_STAGE_EXPERTS];
+    uint16_t up[BATCH_STAGE_EXPERTS * BATCH_STAGE_HIDDEN];
+    uint16_t down[BATCH_STAGE_EXPERTS * BATCH_STAGE_HIDDEN];
+    float norms[BATCH_STAGE_EXPERTS * BATCH_STAGE_HIDDEN];
+    size_t stage_batch_calls;
+    size_t stage_batch_sizes[2];
+    size_t stage_successes;
+    size_t stage_releases[BATCH_STAGE_EXPERTS];
+    size_t expert_loads[BATCH_STAGE_EXPERTS];
+    size_t expert_releases[BATCH_STAGE_EXPERTS];
+    size_t recorded_batches;
+    size_t recorded_selected;
+    size_t recorded_staged;
+    size_t recorded_fallback;
+} stage_batch_fixture_t;
+
+static int load_stage_batch_expert(void *opaque, int layer_id,
+                                   uint32_t expert_id,
+                                   ergo_moe_expert_weights_t *out) {
+    stage_batch_fixture_t *p = opaque;
+    if (layer_id != 1 || expert_id >= BATCH_STAGE_EXPERTS || !out) return -1;
+    p->expert_loads[expert_id]++;
+    *out = p->experts[expert_id];
+    return 0;
+}
+
+static void release_stage_batch_expert(void *opaque,
+                                       ergo_moe_expert_weights_t *weights) {
+    stage_batch_fixture_t *p = opaque;
+    assert(weights->expert_id < BATCH_STAGE_EXPERTS);
+    p->expert_releases[weights->expert_id]++;
+}
+
+static int stage_batch_experts_fixture(void *opaque, int layer_id,
+                                       const uint32_t *expert_ids,
+                                       size_t count, uint8_t *staged) {
+    stage_batch_fixture_t *p = opaque;
+    if (layer_id != 1 || !expert_ids || !staged || count == 0 ||
+        count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX ||
+        p->stage_batch_calls >= 2) return -1;
+    p->stage_batch_sizes[p->stage_batch_calls++] = count;
+    for (size_t i = 0; i < count; ++i) {
+        if (expert_ids[i] >= BATCH_STAGE_EXPERTS) return -1;
+        staged[i] = expert_ids[i] == BATCH_STAGE_EXPERTS - 1 ? 0 : 1;
+        p->stage_successes += staged[i] != 0;
+    }
+    return 0;
+}
+
+static void release_stage_batch_fixture(void *opaque, int layer_id,
+                                        uint32_t expert_id) {
+    stage_batch_fixture_t *p = opaque;
+    assert(layer_id == 1 && expert_id < BATCH_STAGE_EXPERTS);
+    p->stage_releases[expert_id]++;
+}
+
+static void record_stage_batch_fixture(void *opaque, int layer_id,
+                                       size_t selected, size_t staged,
+                                       size_t fallback, int rolled_back) {
+    stage_batch_fixture_t *p = opaque;
+    assert(layer_id == 1 && rolled_back == 0);
+    p->recorded_batches++;
+    p->recorded_selected = selected;
+    p->recorded_staged = staged;
+    p->recorded_fallback = fallback;
+}
+
+static void test_stage_microbatch_groups(void) {
+    stage_batch_fixture_t provider = {0};
+    const size_t hidden = BATCH_STAGE_HIDDEN;
+    uint16_t router_gate[BATCH_STAGE_HIDDEN * BATCH_STAGE_EXPERTS];
+    float router_bias[BATCH_STAGE_EXPERTS] = {0};
+    float pre_norm[BATCH_STAGE_HIDDEN], shared_norm[BATCH_STAGE_HIDDEN];
+    float post_norm[BATCH_STAGE_HIDDEN], post_gate[BATCH_STAGE_HIDDEN] = {0};
+    uint16_t shared_up[BATCH_STAGE_HIDDEN] = {0};
+    uint16_t shared_down[BATCH_STAGE_HIDDEN] = {0};
+    float residual[BATCH_STAGE_EXPERTS * BATCH_STAGE_HIDDEN] = {0};
+    float output[BATCH_STAGE_EXPERTS * BATCH_STAGE_HIDDEN];
+    uint32_t routes[BATCH_STAGE_EXPERTS];
+    for (size_t h = 0; h < hidden; ++h) {
+        pre_norm[h] = shared_norm[h] = post_norm[h] = 1.0f;
+        residual[h * hidden + h] = 1.0f;
+    }
+    for (size_t h = 0; h < hidden; ++h)
+        for (size_t e = 0; e < BATCH_STAGE_EXPERTS; ++e)
+            router_gate[h * BATCH_STAGE_EXPERTS + e] = to_bf16(h == e ? 1.0f : 0.0f);
+    for (size_t e = 0; e < BATCH_STAGE_EXPERTS; ++e) {
+        for (size_t h = 0; h < hidden; ++h) {
+            provider.up[e * hidden + h] = to_bf16(0.125f);
+            provider.down[e * hidden + h] = to_bf16(0.25f);
+            provider.norms[e * hidden + h] = 1.0f;
+        }
+        provider.experts[e] = (ergo_moe_expert_weights_t){
+            .expert_id = (uint32_t)e,
+            .format = ERGO_MOE_EXPERT_BF16,
+            .up_bf16 = provider.up + e * hidden,
+            .up_elements = hidden,
+            .down_bf16 = provider.down + e * hidden,
+            .down_elements = hidden,
+            .norm_scale_f32 = provider.norms + e * hidden,
+            .norm_elements = hidden,
+        };
+    }
+    ergo_moe_shape_t shape = {
+        .hidden = hidden, .intermediate = 1, .shared_intermediate = 1,
+        .experts = BATCH_STAGE_EXPERTS, .top_k = 1,
+        .rms_norm_eps = 1e-12f, .routed_scaling_factor = 1.0f,
+    };
+    ergo_moe_layer_weights_t layer = {
+        .layer_id = 1,
+        .pre_ffn_norm_scale_f32 = pre_norm,
+        .router_gate_bf16 = router_gate,
+        .router_gate_elements = BATCH_STAGE_HIDDEN * BATCH_STAGE_EXPERTS,
+        .router_bias_f32 = router_bias,
+        .router_bias_elements = BATCH_STAGE_EXPERTS,
+        .shared_up_bf16 = shared_up,
+        .shared_up_elements = BATCH_STAGE_HIDDEN,
+        .shared_down_bf16 = shared_down,
+        .shared_down_elements = BATCH_STAGE_HIDDEN,
+        .shared_norm_scale_f32 = shared_norm,
+        .shared_norm_elements = BATCH_STAGE_HIDDEN,
+        .post_ffn_norm_scale_f32 = post_norm,
+        .post_ffn_residual_scale_f32 = post_gate,
+        .stage_experts = stage_batch_experts_fixture,
+        .release_staged_expert = release_stage_batch_fixture,
+        .record_stage_batch = record_stage_batch_fixture,
+    };
+    ergo_moe_trace_t trace = {
+        .expert_ids = routes,
+        .expert_ids_capacity = BATCH_STAGE_EXPERTS,
+    };
+    assert(ergo_moe_forward(&shape, &layer, residual, BATCH_STAGE_EXPERTS,
+            load_stage_batch_expert, release_stage_batch_expert, &provider,
+            output, BATCH_STAGE_EXPERTS * BATCH_STAGE_HIDDEN, &trace) == 0);
+    assert(provider.stage_batch_calls == 2);
+    assert(provider.stage_batch_sizes[0] == ERGO_EJWF_MXFP4_STAGE_BATCH_MAX);
+    assert(provider.stage_batch_sizes[1] == 1);
+    assert(provider.stage_successes == BATCH_STAGE_EXPERTS - 1);
+    assert(provider.recorded_batches == 1);
+    assert(provider.recorded_selected == BATCH_STAGE_EXPERTS);
+    assert(provider.recorded_staged == BATCH_STAGE_EXPERTS - 1);
+    assert(provider.recorded_fallback == 1);
+    for (size_t e = 0; e < BATCH_STAGE_EXPERTS; ++e) {
+        assert(routes[e] == e);
+        assert(provider.expert_loads[e] == 1 && provider.expert_releases[e] == 1);
+        assert(provider.stage_releases[e] == (e < BATCH_STAGE_EXPERTS - 1));
+    }
+}
+
 int main(void) {
+    test_stage_microbatch_groups();
     const float pre_scale[H] = {1.0f, 0.75f};
     uint16_t gate_bf16[H * E];
     const float gate_values[H * E] = {
@@ -315,6 +484,7 @@ int main(void) {
         .post_ffn_residual_scale_f32 = post_gate,
         .prefetch_expert = record_prefetch,
         .stage_expert = record_stage,
+        .stage_experts = record_stage_experts,
         .release_staged_expert = record_stage_release
     };
 
@@ -350,6 +520,7 @@ int main(void) {
     assert(trace.timing.preprocess_router_ns > 0);
     assert(trace.timing.prefetch_ns > 0);
     assert(trace.timing.stage_ns > 0);
+    assert(provider.stage_batch_calls > 0);
     assert(trace.timing.active_expert_gather_ns > 0);
     assert(trace.timing.expert_load_ns > 0);
     assert(trace.timing.expert_forward_ns > 0);

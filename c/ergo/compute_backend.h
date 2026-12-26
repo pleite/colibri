@@ -18,6 +18,17 @@ enum {
 };
 
 enum { ERGO_MXFP4_REUSE_DISTANCE_BUCKETS = 16 };
+enum { ERGO_EJWF_MXFP4_STAGE_BATCH_MAX = 8 };
+
+typedef enum {
+    ERGO_MXFP4_STAGE_NOT_STAGED = 0,
+    ERGO_MXFP4_STAGE_STAGED = 1,
+    ERGO_MXFP4_STAGE_CACHE_HIT = 2,
+    /* Cache-key/pin/admission boundary; not a specific OOM diagnosis. */
+    ERGO_MXFP4_STAGE_FAILED_CACHE = 3,
+    ERGO_MXFP4_STAGE_FAILED_DEVICE = 4,
+    ERGO_MXFP4_STAGE_FAILED_INVALID = 5
+} ergo_mxfp4_stage_result_t;
 
 typedef enum {
     ERGO_COMPUTE_TENSOR_ATTN_QKV = 1,
@@ -131,6 +142,12 @@ typedef struct {
      * the caller releases it with ejwf_mxfp4_factor_cache_unpin. */
     int (*ejwf_mxfp4_factor_cache_stage)(
         void *user, const ergo_ejwf_mxfp4_view_t *view);
+    /* One bounded microbatch of unique, same-shape views. Each result reports
+     * staged, cache hit, or a per-entry failure; successful factors stay pinned.
+     * Returns 0 for per-entry outcomes and -1 only before any entry is changed. */
+    int (*ejwf_mxfp4_factor_cache_stage_batch)(
+        void *user, const ergo_ejwf_mxfp4_view_t *views, size_t count,
+        ergo_mxfp4_stage_result_t *results);
     int (*bf16_linear)(void *user, const ergo_compute_weight_key_t *key,
                        const uint16_t *input_bf16, size_t rows,
                        size_t input_width, const uint16_t *weights_bf16,
