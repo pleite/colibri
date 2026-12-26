@@ -18,7 +18,11 @@ enum {
 };
 
 enum { ERGO_MXFP4_REUSE_DISTANCE_BUCKETS = 16 };
-enum { ERGO_EJWF_MXFP4_STAGE_BATCH_MAX = 8 };
+enum {
+    ERGO_EJWF_MXFP4_STAGE_BATCH_MAX = 8,
+    ERGO_EJWF_MXFP4_MOE_ROWS_MAX = 64,
+    ERGO_EJWF_MXFP4_MOE_TOP_K_MAX = 8,
+};
 
 typedef enum {
     ERGO_MXFP4_STAGE_NOT_STAGED = 0,
@@ -103,6 +107,19 @@ typedef struct {
     uint64_t ejwf_mxfp4_forward_output_copy_ns;
     uint64_t ejwf_mxfp4_forward_output_copy_calls;
     uint64_t ejwf_mxfp4_forward_output_copy_bytes;
+    uint64_t ejwf_mxfp4_moe_begin_calls;
+    uint64_t ejwf_mxfp4_moe_input_upload_bytes;
+    uint64_t ejwf_mxfp4_moe_group_calls;
+    uint64_t ejwf_mxfp4_moe_group_experts;
+    uint64_t ejwf_mxfp4_moe_group_wait_ns;
+    uint64_t ejwf_mxfp4_moe_group_wait_calls;
+    uint64_t ejwf_mxfp4_moe_sync_fallback_experts;
+    uint64_t ejwf_mxfp4_moe_finish_calls;
+    uint64_t ejwf_mxfp4_moe_route_reduce_ns;
+    uint64_t ejwf_mxfp4_moe_output_copy_ns;
+    uint64_t ejwf_mxfp4_moe_output_copy_calls;
+    uint64_t ejwf_mxfp4_moe_output_copy_bytes;
+    size_t ejwf_mxfp4_moe_scratch_capacity_bytes;
     uint64_t ejwf_mxfp4_reuse_distance_log2[ERGO_MXFP4_REUSE_DISTANCE_BUCKETS];
     uint64_t ejwf_factor_upload_calls;
     uint64_t ejwf_factor_upload_bytes;
@@ -127,6 +144,13 @@ typedef struct {
 typedef int (*ergo_output_weight_chunk_reader_t)(
     void *reader_user, size_t first_vocab, size_t chunk_rows,
     uint16_t *weights_bf16, size_t capacity_elements);
+
+typedef struct {
+    const ergo_ejwf_mxfp4_view_t *view;
+    const float *norm_scale_f32;
+    const uint32_t *route_indices; /* linear [row, top_k] indices */
+    size_t route_count;             /* at most the layer row count */
+} ergo_ejwf_mxfp4_moe_expert_t;
 
 typedef struct {
     void *user;
@@ -178,6 +202,24 @@ typedef struct {
         void *user, const ergo_ejwf_mxfp4_view_t *view,
         const uint16_t *inputs_bf16, size_t rows,
         float *outputs, size_t output_capacity);
+    /* Optional resident MoE transaction. begin returns 1 only when no device
+     * work/state was started and the caller may use the synchronous path. */
+    int (*ejwf_mxfp4_moe_begin)(
+        void *user, const uint16_t *normalized_inputs_bf16,
+        size_t rows, size_t hidden, size_t top_k, float rms_norm_eps,
+        const float *bf16_rounded_route_weights);
+    /* One bounded group (<= ERGO_EJWF_MXFP4_STAGE_BATCH_MAX). A return error
+     * must drain queued work before returning. */
+    int (*ejwf_mxfp4_moe_forward_group)(
+        void *user, const ergo_ejwf_mxfp4_moe_expert_t *experts,
+        size_t expert_count);
+    /* Finish the ordered slot accumulation and return BF16 routed branch. The
+     * per-route output buffer is optional and used only for trace capture. */
+    int (*ejwf_mxfp4_moe_finish)(
+        void *user, uint16_t *routed_output_bf16, size_t output_capacity,
+        uint16_t *route_outputs_bf16, size_t route_output_capacity);
+    /* Synchronize before releasing any backend scratch or cache pins. */
+    int (*ejwf_mxfp4_moe_abort)(void *user);
     int (*get_stats)(void *user, ergo_compute_backend_stats_t *out);
 } ergo_compute_backend_t;
 

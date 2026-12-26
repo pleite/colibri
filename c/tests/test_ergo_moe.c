@@ -422,8 +422,11 @@ static void test_stage_microbatch_groups(void) {
     }
 }
 
+#include "ergo_moe_resident_mxfp4_fixture.h"
+
 int main(void) {
     test_stage_microbatch_groups();
+    resident_mxfp4_cpu_test();
     const float pre_scale[H] = {1.0f, 0.75f};
     uint16_t gate_bf16[H * E];
     const float gate_values[H * E] = {

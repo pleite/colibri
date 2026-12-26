@@ -7,7 +7,7 @@
 #include "formats/ejwf_v1.h"
 #include "formats/ejwf_mxfp4_v1.h"
 
-#define ERGO_MOE_MAX_ROWS 64
+#define ERGO_MOE_MAX_ROWS ERGO_EJWF_MXFP4_MOE_ROWS_MAX
 
 typedef struct {
     size_t hidden;
@@ -52,6 +52,9 @@ typedef struct {
     const float *post_ffn_norm_scale_f32;      /* [hidden] */
     const float *post_ffn_residual_scale_f32;  /* [hidden] */
     uint8_t small_weights_validated;
+    /* Set only when a validated package supplies every expert in this layer
+     * as MXFP4; enables the optional resident MoE transaction. */
+    uint8_t ejwf_mxfp4_complete_layer;
     /* Advice is issued for selected experts before staging begins. */
     int (*prefetch_expert)(void *user, int layer_id, uint32_t expert_id);
     /* Returns 1 when the selected expert is staged and pinned. */

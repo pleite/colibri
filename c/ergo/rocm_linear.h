@@ -15,8 +15,8 @@ typedef struct ergo_rocm_backend ergo_rocm_backend_t;
  * effective LRU budget is additionally limited to 80% of initial HIP free
  * memory, retaining a 20% free-memory reserve when possible. Scratch buffers
  * are tracked separately in stats. */
-/* The cache scope is bound to the checkpoint config/index and each EJWF
- * artifact's layer, expert, and payload CRC identity. */
+/* MXFP4 cache identity is bound to checkpoint config/index plus immutable
+ * manifest/layer digests and layer/expert/dimension coordinates. */
 ergo_rocm_backend_t *ergo_rocm_backend_create(
     size_t max_cache_bytes, const uint8_t config_sha256[32],
     const uint8_t index_sha256[32]);
@@ -41,6 +41,10 @@ int ergo_rocm_backend_test_launch_tiled_linear(
     const uint16_t *device_input, const uint16_t *device_weights,
     uint16_t *device_output, size_t rows, size_t input_width,
     size_t output_width, int weight_layout);
+int ergo_rocm_backend_test_fail_mxfp4_moe_after_enqueue(
+    ergo_rocm_backend_t *backend);
+uint64_t ergo_rocm_backend_test_mxfp4_moe_abort_calls(
+    const ergo_rocm_backend_t *backend);
 #endif
 
 #ifdef __cplusplus

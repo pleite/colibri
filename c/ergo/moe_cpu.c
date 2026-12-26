@@ -306,6 +306,154 @@ static int validate_expert(const ergo_moe_shape_t *shape, int layer_id,
     return 1;
 }
 
+static int ejwf_mxfp4_moe_forward_resident(
+    const ergo_moe_shape_t *shape, const ergo_moe_layer_weights_t *layer,
+    const uint16_t *normalized_inputs, size_t rows,
+    const uint32_t *route_ids, const float *route_weights,
+    const uint8_t *active_experts, ergo_moe_load_expert_fn load_expert,
+    ergo_moe_release_expert_fn release_expert, void *provider_user,
+    uint16_t *routed_output, uint16_t *route_outputs,
+    ergo_moe_trace_t *trace, const ergo_compute_backend_t *backend) {
+    uint32_t selected[256];
+    size_t selected_count = 0;
+    for (uint32_t expert_id = 0; expert_id < shape->experts; ++expert_id)
+        if (active_experts[expert_id]) selected[selected_count++] = expert_id;
+
+    uint64_t begin = backend->ejwf_mxfp4_moe_begin(backend->user,
+        normalized_inputs, rows, shape->hidden, shape->top_k,
+        shape->rms_norm_eps, route_weights);
+    if (begin == 1) return 1;
+    if (begin != 0) {
+        (void)backend->ejwf_mxfp4_moe_abort(backend->user);
+        return -1;
+    }
+
+    size_t route_count = rows * shape->top_k;
+    for (size_t offset = 0; offset < selected_count;) {
+        size_t count = selected_count - offset;
+        if (count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX)
+            count = ERGO_EJWF_MXFP4_STAGE_BATCH_MAX;
+        uint64_t stage_group_start = trace ? monotonic_ns() : 0;
+        uint8_t staged[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
+        if (layer->release_staged_expert) {
+            int stage_status = 0;
+            if (layer->stage_experts) {
+                stage_status = layer->stage_experts(provider_user,
+                    layer->layer_id, selected + offset, count, staged);
+            } else if (layer->stage_expert) {
+                for (size_t i = 0; i < count; ++i)
+                    staged[i] = layer->stage_expert(provider_user,
+                        layer->layer_id, selected[offset + i]) == 1;
+            }
+            if (stage_status != 0) memset(staged, 0, count);
+        }
+        size_t staged_count = 0;
+        for (size_t i = 0; i < count; ++i) staged_count += staged[i] != 0;
+        if (layer->record_stage_batch &&
+            (layer->stage_experts || layer->stage_expert))
+            layer->record_stage_batch(provider_user, layer->layer_id, count,
+                                      staged_count, count - staged_count, 0);
+        if (trace)
+            trace->timing.stage_ns +=
+                elapsed_ns(stage_group_start, monotonic_ns());
+
+        ergo_moe_expert_weights_t loaded[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX];
+        ergo_ejwf_mxfp4_moe_expert_t group[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX];
+        uint32_t group_route_indices[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX]
+                                    [ERGO_MOE_MAX_ROWS];
+        uint8_t loaded_ok[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
+        memset(loaded, 0, sizeof(loaded));
+        memset(group, 0, sizeof(group));
+        int group_ok = 1;
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t expert_id = selected[offset + i];
+            uint64_t load_start = trace ? monotonic_ns() : 0;
+            if (load_expert(provider_user, layer->layer_id, expert_id,
+                            &loaded[i]) != 0) {
+                group_ok = 0;
+            } else {
+                loaded_ok[i] = 1;
+                if (!validate_expert(shape, layer->layer_id, expert_id,
+                                     &loaded[i]) ||
+                    loaded[i].format != ERGO_MOE_EXPERT_EJWF_MXFP4)
+                    group_ok = 0;
+            }
+            if (trace)
+                trace->timing.expert_load_ns +=
+                    elapsed_ns(load_start, monotonic_ns());
+            if (!group_ok) break;
+
+            uint64_t gather_start = trace ? monotonic_ns() : 0;
+            size_t expert_routes = 0;
+            for (size_t row = 0; row < rows; ++row)
+                for (size_t slot = 0; slot < shape->top_k; ++slot) {
+                    size_t route = row * shape->top_k + slot;
+                    if (route_ids[route] == expert_id) {
+                        if (expert_routes >= ERGO_MOE_MAX_ROWS) {
+                            group_ok = 0;
+                            break;
+                        }
+                        group_route_indices[i][expert_routes++] = (uint32_t)route;
+                    }
+                }
+            if (trace)
+                trace->timing.active_expert_gather_ns +=
+                    elapsed_ns(gather_start, monotonic_ns());
+            if (!group_ok || expert_routes == 0) {
+                group_ok = 0;
+                break;
+            }
+            group[i].view = &loaded[i].ejwf_mxfp4;
+            group[i].norm_scale_f32 = loaded[i].norm_scale_f32;
+            group[i].route_indices = group_route_indices[i];
+            group[i].route_count = expert_routes;
+        }
+
+        if (group_ok) {
+            uint64_t forward_start = trace ? monotonic_ns() : 0;
+            group_ok = backend->ejwf_mxfp4_moe_forward_group(backend->user,
+                                                             group, count) == 0;
+            if (trace)
+                trace->timing.expert_forward_ns +=
+                    elapsed_ns(forward_start, monotonic_ns());
+        }
+        if (!group_ok) {
+            /* The group callback guarantees that its outstanding work is
+             * drained before returning; abort also drains earlier groups. */
+            (void)backend->ejwf_mxfp4_moe_abort(backend->user);
+            for (size_t i = 0; i < count; ++i) {
+                if (loaded_ok[i]) release_expert(provider_user, &loaded[i]);
+                if (staged[i])
+                    layer->release_staged_expert(provider_user,
+                        layer->layer_id, selected[offset + i]);
+            }
+            return -1;
+        }
+        /* forward_group is synchronous at this boundary, so provider and
+         * staging pins may now be released before the next group is staged. */
+        for (size_t i = 0; i < count; ++i) {
+            release_expert(provider_user, &loaded[i]);
+            if (staged[i])
+                layer->release_staged_expert(provider_user, layer->layer_id,
+                                             selected[offset + i]);
+        }
+        offset += count;
+    }
+
+    uint64_t finish_start = trace ? monotonic_ns() : 0;
+    int finish_status = backend->ejwf_mxfp4_moe_finish(backend->user,
+        routed_output, rows * shape->hidden, route_outputs,
+        trace && trace->expert_outputs_bf16 ? route_count * shape->hidden : 0);
+    if (trace)
+        trace->timing.routed_mix_post_norm_ns +=
+            elapsed_ns(finish_start, monotonic_ns());
+    if (finish_status != 0) {
+        (void)backend->ejwf_mxfp4_moe_abort(backend->user);
+        return -1;
+    }
+    return 0;
+}
+
 static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
                                  const ergo_moe_layer_weights_t *layer,
                                  const float *residual_f32, size_t rows,
@@ -507,6 +655,23 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
     if (timing_enabled)
         trace->timing.prefetch_ns = elapsed_ns(prefetch_start_ns, monotonic_ns());
 
+    int resident_mxfp4 = 0;
+    if (layer->ejwf_mxfp4_complete_layer && backend &&
+        backend->ejwf_mxfp4_moe_begin &&
+        backend->ejwf_mxfp4_moe_forward_group &&
+        backend->ejwf_mxfp4_moe_finish &&
+        backend->ejwf_mxfp4_moe_abort) {
+        int resident_status = ejwf_mxfp4_moe_forward_resident(shape, layer,
+            norm_inputs, rows, route_ids, route_weights, active_experts,
+            load_expert, release_expert, provider_user, expert_output,
+            trace && trace->expert_outputs_bf16
+                ? trace->expert_outputs_bf16 : NULL,
+            trace, backend);
+        if (resident_status < 0) goto cleanup;
+        resident_mxfp4 = resident_status == 0;
+    }
+
+    if (!resident_mxfp4) {
     int stage_enabled = (layer->stage_experts || layer->stage_expert) &&
                         layer->release_staged_expert;
     uint64_t stage_start_ns = timing_enabled && stage_enabled
@@ -623,8 +788,9 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
                 elapsed_ns(scatter_start_ns, monotonic_ns());
         release_expert(provider_user, &expert);
     }
-    if (trace && trace->expert_outputs_bf16)
+    if (!resident_mxfp4 && trace && trace->expert_outputs_bf16)
         memcpy(trace->expert_outputs_bf16, route_outputs, route_outputs_bytes);
+    }
 
     uint64_t shared_start_ns = timing_enabled ? monotonic_ns() : 0;
     int shared_status = shared_forward_rows(shape, layer->layer_id, backend, layer,
@@ -641,13 +807,19 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
             memcpy(trace->shared_branch_bf16 + row * shape->hidden,
                    shared_row, scratch_hidden_bytes);
         for (size_t h = 0; h < shape->hidden; ++h) {
-            float routed_sum = 0.0f;
-            for (size_t slot = 0; slot < shape->top_k; ++slot) {
-                size_t route_index = row * shape->top_k + slot;
-                routed_sum += bf16_to_f32(route_outputs[route_index * shape->hidden + h]) *
-                              route_weights[route_index];
+            uint16_t routed_bf16;
+            if (resident_mxfp4) {
+                routed_bf16 = expert_output[row * shape->hidden + h];
+            } else {
+                float routed_sum = 0.0f;
+                for (size_t slot = 0; slot < shape->top_k; ++slot) {
+                    size_t route_index = row * shape->top_k + slot;
+                    routed_sum += bf16_to_f32(
+                        route_outputs[route_index * shape->hidden + h]) *
+                        route_weights[route_index];
+                }
+                routed_bf16 = f32_to_bf16(routed_sum);
             }
-            uint16_t routed_bf16 = f32_to_bf16(routed_sum);
             if (trace && trace->routed_branch_bf16)
                 trace->routed_branch_bf16[row * shape->hidden + h] = routed_bf16;
             branch[row * shape->hidden + h] = f32_to_bf16(
@@ -674,7 +846,7 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
         }
     }
     if (timing_enabled)
-        trace->timing.routed_mix_post_norm_ns =
+        trace->timing.routed_mix_post_norm_ns +=
             elapsed_ns(mix_start_ns, monotonic_ns());
 
     if (trace) {

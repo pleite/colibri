@@ -235,16 +235,17 @@ ERGO_ROCM10_BUILD_DIR ?= $(CURDIR)/build/ergo-rocm10
 ERGO_ROCM10_OPS_SRCS = ergo/dense_cpu.c ergo/moe_cpu.c ergo/formats/ejwf_factor_cpu.c ergo/formats/ejwf_v1.c ergo/formats/ejwf_mxfp4_v1.c ergo/attention_cpu.c ergo/layer_cpu.c ergo/kv_cache.c ergo_math.c
 ERGO_ROCM10_FIXTURES = tests/test_ergo_attention.c tests/test_ergo_moe.c tests/test_ergo_dense.c
 .PHONY: ergo-rocm10-integration-test
-ergo-rocm10-integration-test: $(ERGO_ROCM10_OPS_SRCS) $(ERGO_ROCM10_FIXTURES) ergo/rocm_linear.hip ergo/rocm_linear.h ergo/compute_backend.h
+ergo-rocm10-integration-test: $(ERGO_ROCM10_OPS_SRCS) $(ERGO_ROCM10_FIXTURES) tests/ergo_moe_resident_mxfp4_fixture.h ergo/rocm_linear.hip ergo/rocm_linear.h ergo/compute_backend.h
 	@test -x "$(ERGO_ROCM10_HIPCC)" || { echo "ROCm 10.2 hipcc not found: set ERGO_ROCM10_VENV or ERGO_ROCM10_HIPCC" >&2; exit 2; }
 	@set -e; d="$(ERGO_ROCM10_BUILD_DIR)"; mkdir -p "$$d"; \
 	for src in $(ERGO_ROCM10_OPS_SRCS); do obj=$$(basename "$$src" .c); \
 	  $(CC) $(CFLAGS) -fPIC -DERGO_USE_ROCM -I. -Iergo -Iergo/formats -c "$$src" -o "$$d/$$obj.o"; \
 	done
-	$(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 -I. -c ergo/rocm_linear.hip -o "$(ERGO_ROCM10_BUILD_DIR)/rocm_linear.o"
+	$(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 -DERGO_ROCM_TEST_HOOKS -I. -c ergo/rocm_linear.hip -o "$(ERGO_ROCM10_BUILD_DIR)/rocm_linear.o"
 	@set -e; d="$(ERGO_ROCM10_BUILD_DIR)"; \
 	for test_src in $(ERGO_ROCM10_FIXTURES); do test=$$(basename "$$test_src" .c); \
-	  $(CC) $(CFLAGS) -fPIC -I. -Iergo -Iergo/formats -c "$$test_src" -o "$$d/$$test.o"; \
+	  test_flags=; if [ "$$test" = test_ergo_moe ]; then test_flags='-DERGO_TEST_ROCM -DERGO_ROCM_TEST_HOOKS'; fi; \
+	  $(CC) $(CFLAGS) -fPIC $$test_flags -I. -Iergo -Iergo/formats -c "$$test_src" -o "$$d/$$test.o"; \
 	  $(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 \
 	    "$$d/$$test.o" "$$d/dense_cpu.o" "$$d/moe_cpu.o" "$$d/ejwf_factor_cpu.o" "$$d/ejwf_v1.o" "$$d/ejwf_mxfp4_v1.o" \
 	    "$$d/attention_cpu.o" "$$d/layer_cpu.o" "$$d/kv_cache.o" "$$d/ergo_math.o" \
@@ -431,7 +432,7 @@ tests/test_ergo_ejwf_factor$(EXE): tests/test_ergo_ejwf_factor.c ergo/formats/ej
 tests/test_ergo_ejwf_mxfp4$(EXE): tests/test_ergo_ejwf_mxfp4.c ergo/formats/ejwf_mxfp4_v1.c ergo/formats/ejwf_mxfp4_v1.h ergo/formats/ejwf_v1.c ergo/formats/ejwf_v1.h st.h
 	$(CC) $(CFLAGS) -I. -Iergo/formats tests/test_ergo_ejwf_mxfp4.c ergo/formats/ejwf_mxfp4_v1.c ergo/formats/ejwf_v1.c -o $@ $(LDFLAGS)
 
-tests/test_ergo_moe$(EXE): tests/test_ergo_moe.c ergo/moe_cpu.c ergo/moe_cpu.h ergo/formats/ejwf_factor_cpu.c ergo/formats/ejwf_factor_cpu.h ergo/formats/ejwf_v1.c ergo/formats/ejwf_v1.h ergo/formats/ejwf_mxfp4_v1.c ergo/formats/ejwf_mxfp4_v1.h ergo/dense_cpu.c ergo/dense_cpu.h ergo/attention_cpu.c ergo/attention_cpu.h ergo/layer_cpu.c ergo/layer_cpu.h ergo/kv_cache.c ergo/kv_cache.h ergo_math.c ergo_math.h
+tests/test_ergo_moe$(EXE): tests/test_ergo_moe.c tests/ergo_moe_resident_mxfp4_fixture.h ergo/moe_cpu.c ergo/moe_cpu.h ergo/compute_backend.h ergo/formats/ejwf_factor_cpu.c ergo/formats/ejwf_factor_cpu.h ergo/formats/ejwf_v1.c ergo/formats/ejwf_v1.h ergo/formats/ejwf_mxfp4_v1.c ergo/formats/ejwf_mxfp4_v1.h ergo/dense_cpu.c ergo/dense_cpu.h ergo/attention_cpu.c ergo/attention_cpu.h ergo/layer_cpu.c ergo/layer_cpu.h ergo/kv_cache.c ergo/kv_cache.h ergo_math.c ergo_math.h
 	$(CC) $(CFLAGS) -I. -Iergo -Iergo/formats tests/test_ergo_moe.c ergo/moe_cpu.c ergo/formats/ejwf_factor_cpu.c ergo/formats/ejwf_v1.c ergo/formats/ejwf_mxfp4_v1.c ergo/dense_cpu.c ergo/attention_cpu.c ergo/layer_cpu.c ergo/kv_cache.c ergo_math.c -o $@ $(LDFLAGS)
 
 tests/test_ergo_kv_cache$(EXE): tests/test_ergo_kv_cache.c ergo/kv_cache.c ergo/kv_cache.h

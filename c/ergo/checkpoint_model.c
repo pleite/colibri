@@ -1327,6 +1327,8 @@ static int load_layer(void *opaque, int layer_id, ergo_model_cpu_layer_t *layer)
             .post_ffn_norm_scale_f32 = host->moe_post_norm,
             .post_ffn_residual_scale_f32 = host->moe_gate,
             .small_weights_validated = host->ready,
+            .ejwf_mxfp4_complete_layer =
+                checkpoint->expert_source == ERGO_WEIGHT_SOURCE_EJWF_MXFP4,
             .prefetch_expert = prefetch_expert,
             .stage_expert = stage_expert,
             .stage_experts = stage_experts,
