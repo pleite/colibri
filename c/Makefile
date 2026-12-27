@@ -354,6 +354,27 @@ ergo-rocm10-build-server: $(ERGO_ROCM10_SERVER_SRCS) ergo/checkpoint_model.h erg
 	  "$(ERGO_ROCM10_BUILD_DIR)/kv_cache.o" "$(ERGO_ROCM10_BUILD_DIR)/ergo_math.o" \
 	  "$(ERGO_ROCM10_BUILD_DIR)/rocm_linear.o" -o "$(ERGO_ROCM10_SERVER_BIN)" $(LDFLAGS)
 
+ERGO_ROCM10_LOGIT_PROBE_SRCS = $(filter-out tools/ergo_candidate_compare_probe.c tools/ergo_progress_status.c,$(ERGO_ROCM10_COMPARE_SRCS)) tools/ergo_greedy_logits_probe.c
+ERGO_ROCM10_LOGIT_PROBE_BIN = $(ERGO_ROCM10_BUILD_DIR)/ergo_greedy_logits_probe_rocm10
+.PHONY: ergo-rocm10-build-logit-probe
+ergo-rocm10-build-logit-probe: $(ERGO_ROCM10_LOGIT_PROBE_SRCS) ergo/checkpoint_model.h ergo/model_cpu.h ergo/sha256.h ergo/rocm_linear.hip ergo/rocm_linear.h ergo/compute_backend.h
+	@test -x "$(ERGO_ROCM10_HIPCC)" || { echo "ROCm 10.2 hipcc not found: set ERGO_ROCM10_VENV or ERGO_ROCM10_HIPCC" >&2; exit 2; }
+	@set -e; d="$(ERGO_ROCM10_BUILD_DIR)"; mkdir -p "$$d"; \
+	for src in $(ERGO_ROCM10_LOGIT_PROBE_SRCS); do obj=$$(basename "$$src" .c); \
+	  $(CC) $(CFLAGS) -fPIC -DERGO_USE_ROCM -DPREFIX_LAYERS=64 -DERGO_PREFILL_CHUNK_ROWS=2 -I. -Iergo -Iergo/formats -Itests -c "$$src" -o "$$d/$$obj.o"; \
+	done
+	$(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 -I. -c ergo/rocm_linear.hip -o "$(ERGO_ROCM10_BUILD_DIR)/rocm_linear.o"
+	$(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 \
+	  "$(ERGO_ROCM10_BUILD_DIR)/ergo_greedy_logits_probe.o" \
+	  "$(ERGO_ROCM10_BUILD_DIR)/checkpoint_model.o" "$(ERGO_ROCM10_BUILD_DIR)/model_cpu.o" \
+	  "$(ERGO_ROCM10_BUILD_DIR)/ergo_catalog.o" "$(ERGO_ROCM10_BUILD_DIR)/weight_provider.o" \
+	  "$(ERGO_ROCM10_BUILD_DIR)/ejwf_v1.o" "$(ERGO_ROCM10_BUILD_DIR)/ejwf_mxfp4_v1.o" \
+	  "$(ERGO_ROCM10_BUILD_DIR)/ejwf_mxfp4_package.o" "$(ERGO_ROCM10_BUILD_DIR)/ejwf_factor_cpu.o" \
+	  "$(ERGO_ROCM10_BUILD_DIR)/layer_cpu.o" "$(ERGO_ROCM10_BUILD_DIR)/dense_cpu.o" \
+	  "$(ERGO_ROCM10_BUILD_DIR)/moe_cpu.o" "$(ERGO_ROCM10_BUILD_DIR)/attention_cpu.o" \
+	  "$(ERGO_ROCM10_BUILD_DIR)/kv_cache.o" "$(ERGO_ROCM10_BUILD_DIR)/ergo_math.o" \
+	  "$(ERGO_ROCM10_BUILD_DIR)/rocm_linear.o" -o "$(ERGO_ROCM10_LOGIT_PROBE_BIN)" $(LDFLAGS)
+
 backend_runtime.o: backend_runtime.c backend_runtime.h parallelism.h
 	$(CC) $(CFLAGS) $(NPU_BACKEND_CFLAGS) $(ROCM_BACKEND_CFLAGS) $(VULKAN_BACKEND_CFLAGS) -c backend_runtime.c -o $@
 

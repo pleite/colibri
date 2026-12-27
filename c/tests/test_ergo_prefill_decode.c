@@ -677,6 +677,23 @@ int main(void) {
     ergo_model_cpu_free(&greedy);
 
     reset_observations(&fixture);
+    fixture.force_eos_position = prompt_count + 1;
+    fixture.eos_token_id = ergo_token_fixture_eos_ids[0];
+    ergo_model_cpu_t eos_token;
+    assert(ergo_model_cpu_init(&eos_token, &config, &callbacks, &fixture) == 0);
+    uint32_t eos_generated[4];
+    size_t eos_generated_count = 0;
+    assert(ergo_model_cpu_greedy(&eos_token, prompt, prompt_count, 4,
+            ergo_token_fixture_eos_ids, ERGO_TOKEN_FIXTURE_EOS_COUNT,
+            eos_generated, 4, &eos_generated_count) == 0);
+    assert(eos_generated_count == 3);
+    assert(eos_generated[2] == ergo_token_fixture_eos_ids[0]);
+    assert(eos_token.next_position == prompt_count + 2);
+    ergo_model_cpu_free(&eos_token);
+
+    reset_observations(&fixture);
+    fixture.force_eos_position = prompt_count + 1;
+    fixture.eos_token_id = ergo_token_fixture_eos_ids[1];
     ergo_model_cpu_t streamed;
     assert(ergo_model_cpu_init(&streamed, &config, &callbacks, &fixture) == 0);
     token_stream_fixture_t stream = {0};
@@ -690,6 +707,29 @@ int main(void) {
     assert(streamed.next_position == prompt_count + 2);
     assert(streamed.kv[0].count == prompt_count + 2 && streamed.kv[1].count == 2);
     ergo_model_cpu_free(&streamed);
+
+    /* Scoring an expected EOS candidate must not alter greedy argmax output. */
+    reset_observations(&fixture);
+    fixture.force_eos_position = prompt_count + 1;
+    fixture.eos_token_id = ergo_token_fixture_eos_ids[1];
+    ergo_model_cpu_t scored;
+    assert(ergo_model_cpu_init(&scored, &config, &callbacks, &fixture) == 0);
+    token_stream_fixture_t scored_stream = {0};
+    size_t scored_count = 0;
+    int64_t eos_score_id = (int64_t)ergo_token_fixture_eos_ids[1];
+    assert(ergo_model_cpu_greedy_stream_with_target_logit(
+            &scored, prompt, prompt_count, 4,
+            ergo_token_fixture_eos_ids, ERGO_TOKEN_FIXTURE_EOS_COUNT,
+            eos_score_id, collect_stream_token, &scored_stream,
+            &scored_count) == 0);
+    assert(scored_count == generated_count && scored_stream.count == generated_count);
+    assert(memcmp(scored_stream.ids, generated,
+                  generated_count * sizeof(generated[0])) == 0);
+    assert(scored_stream.ids[generated_count - 1] == fixture.eos_token_id);
+    assert(fixture.output_count == prompt_count + 2);
+    for (size_t i = 0; i < fixture.output_count; ++i)
+        assert(fixture.output[i].expected == eos_score_id);
+    ergo_model_cpu_free(&scored);
 
     /* Cancellation is reported after the emitted token; reset permits reuse. */
     reset_observations(&fixture);

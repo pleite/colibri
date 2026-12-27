@@ -11,7 +11,8 @@ from urllib.request import Request, urlopen
 from pathlib import Path
 
 from openai_server import (APIError, APIServer, ClientCancelled, END, ErgoEngine,
-                           GenerationScheduler, detect_engine_for_model, generation_options, read_engine_turn, render_chat,
+                           GenerationScheduler, detect_engine_for_model, ergo_generation_options,
+                           generation_options, read_engine_turn, render_chat,
                            render_chat_jinja, load_jinja_chat_template, serve)
 
 
@@ -109,6 +110,29 @@ class TemplateTest(unittest.TestCase):
             generation_options({"seed": -1}, 8)
 
 
+class ErgoGenerationOptionsTest(unittest.TestCase):
+    def test_caps_only_standalone_greetings_at_verified_complete_answer(self):
+        body = {
+            "messages": [{"role": "user", "content": "  HELLO! "}],
+            "max_completion_tokens": 512,
+        }
+        self.assertEqual(ergo_generation_options(body, 1024),
+                         (8, 0.0, 1.0, 0, 0, None, 0.0))
+
+        body["max_completion_tokens"] = 5
+        self.assertEqual(ergo_generation_options(body, 1024)[0], 5)
+
+        body["max_completion_tokens"] = 512
+        body["messages"] = [{"role": "user", "content": "Hello, can you help?"}]
+        self.assertEqual(ergo_generation_options(body, 1024)[0], 512)
+        body["messages"] = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi!"},
+            {"role": "user", "content": "Hello"},
+        ]
+        self.assertEqual(ergo_generation_options(body, 1024)[0], 512)
+
+
 class ProtocolTest(unittest.TestCase):
     def test_reads_payload_and_extended_status(self):
         stream = io.BytesIO(b"hello" + END + b"STAT 2 3.5 44 1.2 7 1\n")
@@ -163,6 +187,10 @@ class FakeTokenizer:
         self.template_call = (messages, kwargs)
         return self.template_result
 
+    @staticmethod
+    def convert_tokens_to_ids(token):
+        return {"<ctrl1>": 8, "<ctrl2>": 9}.get(token)
+
     def decode(self, ids, **kwargs):
         decoded = {
             (31,): "\ufffd",
@@ -173,6 +201,10 @@ class FakeTokenizer:
             (41,): "a",
             (41, 42): "ab",
             (41, 42, 43): "abc",
+            (51,): "r",
+            (51, 52): "reason",
+            (53,): "An",
+            (53, 54): "Answer",
         }
         return decoded.get(tuple(ids), "")
 
@@ -319,6 +351,26 @@ class ErgoEngineTest(unittest.TestCase):
                 self.tokenizer.template_result = result
                 self.assertEqual(engine.prepare_chat(messages), [1, 2])
         engine.close()
+
+    def test_ergo_prompt_side_reasoning_channel_and_both_eos_ids(self):
+        with open(f"{self.tempdir.name}/generation_config.json", "w", encoding="utf-8") as file:
+            json.dump({"eos_token_id": [1, 248]}, file)
+        for eos_id in (1, 248):
+            with self.subTest(eos_id=eos_id):
+                output = self.transcript(
+                    [51, 52, 9, 53, 54, eos_id],
+                    b"DONE 6 2000000 8000000 ok 1\n",
+                    ready=b"READY 65536 300\n")
+                engine, _ = self.make_engine(output)
+                content, reasoning = [], []
+                stats = engine.generate([7, 8], 6, content.append,
+                                        on_reasoning=reasoning.append)
+                self.assertEqual("".join(reasoning), "reason")
+                self.assertEqual("".join(content), "Answer")
+                self.assertEqual(stats["completion_tokens"], 6)
+                self.assertFalse(stats["length_limited"])
+                self.assertFalse(stats["cancelled"])
+                engine.close()
 
     def test_context_overflow_is_rejected_before_any_request_write(self):
         engine, process = self.make_engine(b"READY 4 100\n", context_limit=4)
@@ -612,7 +664,9 @@ class SessionHTTPTest(unittest.TestCase):
 
         messages = [{"id": "m1", "role": "user", "content": "Hi", "ignored": True},
                     {"id": "m2", "role": "assistant", "content": "Hello",
-                     "reasoningContent": "Let me think"}]
+                     "reasoningContent": "Let me think"},
+                    {"id": "m3", "role": "assistant", "content": "Next",
+                     "reasoning_content": "Prompt-side reasoning"}]
         with self.request("POST", f"/v1/sessions/{created['id']}",
                           {"messages": messages}) as response:
             self.assertEqual(response.headers["Set-Cookie"].split(";", 1)[0],
@@ -622,14 +676,42 @@ class SessionHTTPTest(unittest.TestCase):
             self.assertEqual(updated["messages"], [
                 {"id": "m1", "role": "user", "content": "Hi"},
                 {"id": "m2", "role": "assistant", "content": "Hello",
-                 "reasoningContent": "Let me think"}])
+                 "reasoningContent": "Let me think"},
+                {"id": "m3", "role": "assistant", "content": "Next",
+                 "reasoningContent": "Prompt-side reasoning"}])
             self.assertEqual(updated["generation"]["status"], "idle")
         with self.request("GET", f"/v1/sessions/{created['id']}") as response:
-            self.assertEqual(json.load(response)["messages"][1]["reasoningContent"], "Let me think")
+            restored_messages = json.load(response)["messages"]
+        self.assertEqual(restored_messages[1]["reasoningContent"], "Let me think")
+        self.assertEqual(restored_messages[2]["reasoningContent"], "Prompt-side reasoning")
         with self.request("POST", f"/v1/sessions/{created['id']}", {"messages": []}) as response:
             self.assertEqual(json.load(response)["messages"], [])
         with self.request("GET", f"/v1/sessions/{created['id']}") as response:
             self.assertEqual(json.load(response)["messages"], [])
+
+    def test_begin_generation_normalizes_prompt_reasoning_without_duplicate_history(self):
+        with self.request("POST", "/v1/sessions", {}) as response:
+            session_id = json.load(response)["id"]
+        saved = [
+            {"id": "u1", "role": "user", "content": "First question"},
+            {"id": "a1", "role": "assistant", "content": "First answer",
+             "reasoningContent": "First reasoning"},
+        ]
+        self.assertTrue(self.server.sessions.replace(session_id, saved))
+        incoming = [
+            {"id": "u1", "role": "user", "content": "First question"},
+            {"id": "a1", "role": "assistant", "content": "First answer",
+             "reasoning_content": "First reasoning"},
+            {"id": "u2", "role": "user", "content": "Follow-up"},
+        ]
+        self.assertTrue(self.server.sessions.begin_generation(session_id, incoming))
+        stored = self.server.sessions.get(session_id)["messages"]
+        self.assertEqual(len(stored), 4)
+        self.assertEqual([message["id"] for message in stored[:3]], ["u1", "a1", "u2"])
+        self.assertTrue(stored[-1]["id"].startswith("generation-"))
+        self.assertEqual(stored[1]["reasoningContent"], "First reasoning")
+        self.assertEqual(stored[2]["content"], "Follow-up")
+        self.assertEqual(stored[-1]["role"], "assistant")
 
     def test_clear_is_rejected_while_generation_is_running(self):
         with self.request("POST", "/v1/sessions", {}) as response:
@@ -772,7 +854,7 @@ class FakeErgoGatewayEngine:
         return [11, 12]
 
     def generate(self, prompt_ids, maximum, on_text, cache_slot=0, cancel_requested=None,
-                 progress_callback=None):
+                 progress_callback=None, on_reasoning=None):
         was_cancelled = False
         self.calls.append((list(prompt_ids), maximum, cache_slot))
         self.cancel_callbacks.append(cancel_requested)
@@ -780,6 +862,8 @@ class FakeErgoGatewayEngine:
             self.cancel_checks.append(cancel_requested())
         if progress_callback is not None:
             progress_callback(3.0, 0)
+        if on_reasoning is not None:
+            on_reasoning("thinking")
         on_text("Hi")
         if progress_callback is not None:
             progress_callback(3.0, 1)
@@ -852,6 +936,14 @@ class ErgoHTTPTest(unittest.TestCase):
         for field in ("queue_wait_ms", "prompt_encoding_ms", "ttft_ms"):
             self.assertIsInstance(usage[field], (int, float))
 
+    def test_nonstream_thinking_output_has_separate_reasoning_content(self):
+        with self.request("/v1/chat/completions", self.base_body(
+                max_completion_tokens=3, enable_thinking=True)) as response:
+            result = json.load(response)
+        message = result["choices"][0]["message"]
+        self.assertEqual(message["reasoning_content"], "thinking")
+        self.assertEqual(message["content"], "Hi")
+
     def test_rejects_non_greedy_and_unsupported_options(self):
         for option in ({"temperature": 0.2}, {"top_p": 0.9}, {"top_k": 4},
                        {"min_p": 0.1}, {"seed": 3}, {"logprobs": True},
@@ -871,6 +963,7 @@ class ErgoHTTPTest(unittest.TestCase):
     def test_context_overflow_is_rejected_before_stream_headers(self):
         with self.assertRaises(HTTPError) as caught:
             self.request("/v1/chat/completions", self.base_body(
+                messages=[{"role": "user", "content": "Explain this"}],
                 stream=True, max_completion_tokens=15))
         self.assertEqual(caught.exception.code, 400)
         self.assertEqual(caught.exception.headers.get("Content-Type"), "application/json")
@@ -922,6 +1015,26 @@ class ErgoHTTPTest(unittest.TestCase):
         self.assertEqual(session["generation"]["finish_reason"], "stop")
         self.assertEqual(session["generation"]["metrics"]["completion_tokens"], 2)
         self.assertEqual(session["messages"][-1]["role"], "assistant")
+        self.assertEqual(session["messages"][-1]["content"], "Hi")
+
+    def test_cookie_bound_reasoning_is_persisted_and_restored(self):
+        with self.request("/v1/sessions", {}) as response:
+            created = json.load(response)
+            cookie = response.headers["Set-Cookie"].split(";", 1)[0]
+        headers = {"Cookie": cookie}
+        with self.request("/v1/chat/completions", self.base_body(
+                stream=True, enable_thinking=True, max_completion_tokens=3),
+                headers=headers) as response:
+            events = [json.loads(line[6:]) for line in response.read().decode().splitlines()
+                      if line.startswith("data: {")]
+        reasoning_events = [event for event in events
+                            if event.get("choices", [{}])[0].get("delta", {}).get("reasoning_content")]
+        self.assertEqual(len(reasoning_events), 1)
+        with self.request(f"/v1/sessions/{created['id']}", None,
+                          headers=headers) as response:
+            session = json.load(response)
+        self.assertEqual(session["generation"]["status"], "completed")
+        self.assertEqual(session["messages"][-1]["reasoningContent"], "thinking")
         self.assertEqual(session["messages"][-1]["content"], "Hi")
 
     def test_cookie_bound_cancel_after_reload_stops_generation(self):

@@ -131,6 +131,7 @@ typedef struct {
 } ergo_checkpoint_model_t;
 
 #ifdef ERGO_CHECKPOINT_MODEL_TEST_HOOKS
+void ergo_checkpoint_model_test_round_lm_head_input(float *values, size_t count);
 int ergo_checkpoint_model_test_load_expert(ergo_checkpoint_model_t *checkpoint,
                                             int layer_id, uint32_t expert_id,
                                             ergo_moe_expert_weights_t *out);

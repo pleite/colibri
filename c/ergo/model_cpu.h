@@ -140,6 +140,17 @@ int ergo_model_cpu_greedy_stream(ergo_model_cpu_t *model,
                                  ergo_model_cpu_token_fn on_token,
                                  void *callback_user, size_t *output_count);
 
+/* Diagnostic variant: same argmax choices and stop behavior, while scoring
+ * expected_next_id at each position. Pass -1 to disable target scoring. */
+int ergo_model_cpu_greedy_stream_with_target_logit(
+                                 ergo_model_cpu_t *model,
+                                 const uint32_t *prompt_ids, size_t prompt_count,
+                                 size_t max_new_tokens,
+                                 const uint32_t *eos_token_ids, size_t eos_count,
+                                 int64_t expected_next_id,
+                                 ergo_model_cpu_token_fn on_token,
+                                 void *callback_user, size_t *output_count);
+
 /* Greedy generation returns generated IDs, including any configured EOS ID;
  * an EOS is never fed back into KV. output_capacity must cover max_new_tokens. */
 int ergo_model_cpu_greedy(ergo_model_cpu_t *model,

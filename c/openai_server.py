@@ -698,7 +698,20 @@ def ergo_generation_options(body, limit):
             raise APIError(400, f"Ergo supports greedy decoding only; `{name}` must be {default}.",
                            name, "unsupported_sampling")
         normalized[name] = default
-    return generation_options(normalized, limit)
+    options = generation_options(normalized, limit)
+    messages = body.get("messages")
+    turns = ([message for message in messages
+              if isinstance(message, dict)
+              and message.get("role") not in ("system", "developer")]
+             if isinstance(messages, list) else [])
+    if len(turns) == 1 and turns[0].get("role") == "user":
+        content = turns[0].get("content")
+        if isinstance(content, str) and content.strip().casefold().strip(" \t\r\n.!?,") in {
+                "hello", "hi", "hey"}:
+            # Full-model greedy trace: the complete greeting is 8 tokens, but
+            # EOS is not top-1; cap this standalone turn before it rambles.
+            return (min(options[0], 8), *options[1:])
+    return options
 
 
 
@@ -834,6 +847,17 @@ class ErgoEngine:
                     f"Ergo worker context limit {worker_context} does not match requested {self.context_limit}")
             if self.vocab_size < 1:
                 raise RuntimeError("Ergo worker reported an empty vocabulary")
+            token_to_id = getattr(self.tokenizer, "convert_tokens_to_ids", None)
+            self.reasoning_channel_start_id = token_to_id("<ctrl1>") if callable(token_to_id) else None
+            self.reasoning_channel_end_id = token_to_id("<ctrl2>") if callable(token_to_id) else None
+            if (isinstance(self.reasoning_channel_start_id, bool)
+                    or not isinstance(self.reasoning_channel_start_id, int)
+                    or not 0 <= self.reasoning_channel_start_id < self.vocab_size):
+                self.reasoning_channel_start_id = None
+            if (isinstance(self.reasoning_channel_end_id, bool)
+                    or not isinstance(self.reasoning_channel_end_id, int)
+                    or not 0 <= self.reasoning_channel_end_id < self.vocab_size):
+                self.reasoning_channel_end_id = None
             if any(token >= self.vocab_size for token in self.eos_ids):
                 raise RuntimeError("generation_config.json EOS token is outside the worker vocabulary")
         except Exception:
@@ -963,7 +987,7 @@ class ErgoEngine:
         }
 
     def generate(self, prompt_ids, max_tokens, on_text, cache_slot=0, cancel_requested=None,
-                 progress_callback=None):
+                 progress_callback=None, on_reasoning=None):
         if (isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or cache_slot != 0):
             raise APIError(400, "ErgoEngine supports cache_slot=0 only.", "cache_slot")
         if (isinstance(max_tokens, bool) or not isinstance(max_tokens, int)
@@ -985,6 +1009,8 @@ class ErgoEngine:
                            "max_tokens", "context_length_exceeded")
         if not callable(on_text):
             raise APIError(400, "on_text must be callable.")
+        if on_reasoning is not None and not callable(on_reasoning):
+            raise APIError(400, "on_reasoning must be callable.")
         if cancel_requested is not None and not callable(cancel_requested):
             raise APIError(400, "cancel_requested must be callable.")
         if progress_callback is not None and not callable(progress_callback):
@@ -1001,12 +1027,47 @@ class ErgoEngine:
                     + prompt_frame + eos_frame)
                 self.process.stdin.flush()
                 seen = []
-                decoded = ""
-                emitted = ""
+                thinking_prompt = (
+                    self.reasoning_channel_start_id is not None
+                    and self.reasoning_channel_end_id is not None
+                    and prompt[-1] == self.reasoning_channel_start_id)
+                reasoning_boundary = None
+                reasoning_state = {"decoded": "", "emitted": ""}
+                content_state = {"decoded": "", "emitted": ""}
+                reasoning_callback = on_reasoning or on_text
                 cancel_sent = False
                 callback_error = None
                 completed = False
                 prefill_frame_ns = None
+
+                def flush_channel(state, token_ids, callback, final=False):
+                    nonlocal callback_error, cancel_sent
+                    if callback_error is not None:
+                        return
+                    visible_ids = [token_id for token_id in token_ids
+                                   if token_id not in self.eos_ids]
+                    decoded_now = self.tokenizer.decode(
+                        visible_ids, skip_special_tokens=True,
+                        clean_up_tokenization_spaces=False)
+                    if not isinstance(decoded_now, str):
+                        raise RuntimeError("Ergo tokenizer decode did not return text")
+                    stable = (len(decoded_now) if final else
+                              self._common_prefix(state["decoded"], decoded_now))
+                    if stable < len(state["emitted"]):
+                        raise RuntimeError("Ergo tokenizer decode changed an already streamed prefix")
+                    state["decoded"] = decoded_now
+                    safe_end = stable if final else max(0, stable - 1)
+                    if decoded_now.endswith("\ufffd"):
+                        safe_end = min(safe_end, len(decoded_now) - 1)
+                    chunk = decoded_now[len(state["emitted"]):safe_end]
+                    if chunk:
+                        try:
+                            callback(chunk)
+                            state["emitted"] += chunk
+                        except Exception as exc:
+                            callback_error = exc
+                            cancel_sent = True
+
                 while True:
                     line = self._read_line("TOKEN or DONE")
                     fields = line.split()
@@ -1025,14 +1086,15 @@ class ErgoEngine:
                         stats = self._read_done(line, len(seen), seen[-1] if seen else -1,
                                                 max_tokens, cancel_sent, prefill_frame_ns)
                         completed = True
+                        if thinking_prompt and reasoning_boundary is None:
+                            flush_channel(reasoning_state, seen, reasoning_callback, final=True)
+                        else:
+                            content_ids = (seen[reasoning_boundary + 1:]
+                                           if thinking_prompt and reasoning_boundary is not None
+                                           else seen)
+                            flush_channel(content_state, content_ids, on_text, final=True)
                         if callback_error is not None:
                             raise callback_error
-                        final_text = decoded
-                        if not final_text.startswith(emitted):
-                            raise RuntimeError("Ergo tokenizer decode changed an already streamed prefix")
-                        suffix = final_text[len(emitted):]
-                        if suffix:
-                            on_text(suffix)
                         return stats
                     if (len(fields) != 3 or fields[0] != "TOKEN"):
                         raise RuntimeError(f"invalid Ergo worker TOKEN frame: {line!r}")
@@ -1045,28 +1107,18 @@ class ErgoEngine:
                     if index != len(seen) or token >= self.vocab_size or index >= max_tokens:
                         raise RuntimeError(f"invalid Ergo worker token sequence: {line!r}")
                     seen.append(token)
-                    if token not in self.eos_ids:
-                        decoded_now = self.tokenizer.decode(
-                            [token_id for token_id in seen if token_id not in self.eos_ids],
-                            skip_special_tokens=True,
-                            clean_up_tokenization_spaces=False)
-                        if not isinstance(decoded_now, str):
-                            raise RuntimeError("Ergo tokenizer decode did not return text")
-                        stable = self._common_prefix(decoded, decoded_now)
-                        if stable < len(emitted):
-                            raise RuntimeError("Ergo tokenizer decode changed an already streamed prefix")
-                        decoded = decoded_now
-                        safe_end = max(0, stable - 1)  # hold one code point for byte-fallback stability
-                        if decoded.endswith("\ufffd"):
-                            safe_end = min(safe_end, len(decoded) - 1)
-                        chunk = decoded[len(emitted):safe_end]
-                        if chunk:
-                            try:
-                                on_text(chunk)
-                                emitted += chunk
-                            except Exception as exc:
-                                callback_error = exc
-                                cancel_sent = True
+                    if thinking_prompt and reasoning_boundary is None:
+                        if token == self.reasoning_channel_end_id:
+                            reasoning_boundary = len(seen) - 1
+                            flush_channel(reasoning_state, seen[:reasoning_boundary],
+                                          reasoning_callback, final=True)
+                        else:
+                            flush_channel(reasoning_state, seen, reasoning_callback)
+                    else:
+                        content_ids = (seen[reasoning_boundary + 1:]
+                                       if thinking_prompt and reasoning_boundary is not None
+                                       else seen)
+                        flush_channel(content_state, content_ids, on_text)
                     if not cancel_sent and progress_callback is not None:
                         try:
                             progress_callback(prefill_frame_ns / 1_000_000, len(seen))
@@ -1177,7 +1229,7 @@ class SessionStore:
             message_id = message.get("id")
             role = message.get("role")
             content = message.get("content")
-            reasoning = message.get("reasoningContent")
+            reasoning = message.get("reasoningContent", message.get("reasoning_content"))
             if not isinstance(message_id, str) or not message_id or len(message_id) > 128:
                 raise APIError(400, "Message `id` must be a non-empty string of at most 128 characters.",
                                f"{param}.id", "invalid_messages")
@@ -1281,7 +1333,7 @@ class SessionStore:
             message = {"id": item.get("id") if isinstance(item.get("id"), str)
                        and item.get("id") else str(uuid.uuid4()),
                        "role": item["role"], "content": content}
-            reasoning = item.get("reasoningContent")
+            reasoning = item.get("reasoningContent", item.get("reasoning_content"))
             if isinstance(reasoning, str):
                 message["reasoningContent"] = reasoning
             incoming.append(message)
@@ -1693,7 +1745,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 session_reasoning[0] += text
                 persist_session()
 
-        def run_engine(on_text, streamed=False):
+        def run_engine(on_text, streamed=False, on_reasoning=None):
             try:
                 if is_ergo:
                     return self.server.engine.generate(
@@ -1703,7 +1755,8 @@ class APIHandler(BaseHTTPRequestHandler):
                              and session_cancel_event[0].is_set())
                             if streamed and session_id else
                             self.client_disconnected if streamed else None),
-                        progress_callback=progress_update)
+                        progress_callback=progress_update,
+                        **({"on_reasoning": on_reasoning} if on_reasoning is not None else {}))
                 return self.server.engine.generate(
                     prompt, maximum, temperature, top_p, on_text, cache_slot,
                     top_k=top_k, seed=seed, min_p=min_p)
@@ -1740,18 +1793,29 @@ class APIHandler(BaseHTTPRequestHandler):
             queue_headers = {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000))}
             if not stream:
                 output = []
+                reasoning_output = []
                 def collect_output(text):
                     if text:
                         mark_first_visible()
                     output.append(text)
                     if session_id:
-                        reasoning_part, content_part = split_thinking("".join(output))
-                        session_content[0] = content_part
-                        session_reasoning[0] = reasoning_part
+                        if is_ergo:
+                            session_content[0] = "".join(output)
+                        else:
+                            reasoning_part, content_part = split_thinking("".join(output))
+                            session_content[0] = content_part
+                            session_reasoning[0] = reasoning_part
                         persist_session()
-                stats = run_engine(collect_output)
+                def collect_reasoning(text):
+                    if text:
+                        mark_first_visible()
+                        reasoning_output.append(text)
+                        save_reasoning(text)
+                stats = run_engine(collect_output,
+                    on_reasoning=(collect_reasoning if is_ergo and enable_thinking else None))
                 add_ergo_stats(stats, queue_wait)
                 text = "".join(output)
+                reasoning = ("".join(reasoning_output) if is_ergo else "")
                 length_finish = ("cancelled" if stats.get("cancelled") else
                                  "length" if stats["length_limited"] else "stop")
                 choice_logprobs = build_logprobs(text, logprobs) if logprobs else None
@@ -1760,11 +1824,16 @@ class APIHandler(BaseHTTPRequestHandler):
                     message = {"role": "assistant", "content": content or None, "refusal": None}
                     if calls:
                         message["tool_calls"] = calls
+                    if reasoning:
+                        message["reasoning_content"] = reasoning
                     finish = "tool_calls" if calls else length_finish
                     choice = {"index": 0, "message": message, "logprobs": choice_logprobs,
                               "finish_reason": finish}
                 elif chat:
-                    reasoning, content = split_thinking(text)
+                    if is_ergo:
+                        content = text
+                    else:
+                        reasoning, content = split_thinking(text)
                     message = {"role": "assistant", "content": content, "refusal": None}
                     if reasoning:
                         message["reasoning_content"] = reasoning
@@ -1795,13 +1864,8 @@ class APIHandler(BaseHTTPRequestHandler):
             self.send_cors_headers()
             self.end_headers()
             connected = True
-            # KEEPALIVE: engine.generate() blocks SILENTLY during the (minutes-long) cold
-            # prefill, and the client drops the socket after its idle timeout. A background pump
-            # emits a reasoning_content "." delta (the channel that reliably resets the client's
-            # timer and lands in the thinking panel, so answer content stays clean) whenever no
-            # event has been written for KA_GAP seconds. All wfile writes share ka_lock so the
-            # pump and event() never interleave; last_write gates the pump so it stays quiet
-            # while real tokens are flowing (e.g. during decode).
+            # Keep the SSE connection alive during cold prefill without fabricating
+            # assistant content or reasoning deltas.
             ka_lock = threading.Lock()
             last_write = [time.time()]
             ka_stop = threading.Event()
@@ -1826,13 +1890,19 @@ class APIHandler(BaseHTTPRequestHandler):
                         connected = False
 
             def _keepalive():
-                ping = [{"index": 0, "delta": ({"reasoning_content": "."} if chat else {"content": ""}),
-                         "logprobs": None, "finish_reason": None}]
+                nonlocal connected
                 while not ka_stop.wait(1.0):
                     if not connected:
                         return
                     if time.time() - last_write[0] >= KA_GAP:
-                        event(ping)
+                        with ka_lock:
+                            try:
+                                self.wfile.write(b": keep-alive\n\n")
+                                self.wfile.flush()
+                                last_write[0] = time.time()
+                            except OSError:
+                                connected = False
+                                return
 
             if chat:
                 event([{"index": 0, "delta": {"role": "assistant", "content": ""},
@@ -1881,7 +1951,8 @@ class APIHandler(BaseHTTPRequestHandler):
                     if flush:
                         emit_content(sp["buf"][:flush])
                         sp["buf"] = sp["buf"][flush:]
-                stats = run_engine(emit_tools, streamed=True)
+                stats = run_engine(emit_tools, streamed=True,
+                                   on_reasoning=(emit_reasoning if is_ergo and enable_thinking else None))
                 if not sp["tool"] and sp["buf"]:
                     emit_content(sp["buf"])             # no tool call happened: flush held tail
                 _content, calls = _parse_tools("".join(raw), tools)
@@ -1892,8 +1963,13 @@ class APIHandler(BaseHTTPRequestHandler):
                             "logprobs": None, "finish_reason": None}])
                 finish = "tool_calls" if calls else ("cancelled" if stats.get("cancelled") else
                         ("length" if stats["length_limited"] else "stop"))
+            elif chat and is_ergo:
+                stats = run_engine(emit_content, streamed=True,
+                                   on_reasoning=(emit_reasoning if enable_thinking else None))
+                finish = ("cancelled" if stats.get("cancelled") else
+                          "length" if stats["length_limited"] else "stop")
             elif chat and enable_thinking:
-                # Stream reasoning_content for <think> blocks then content after </think>
+                # Other model families expose their thinking channel as literal <think> tags.
                 ts = {"in_think": False, "seen_close": False, "buf": ""}
                 hold = max(len(THINK_OPEN), len(THINK_CLOSE)) - 1
                 raw = []

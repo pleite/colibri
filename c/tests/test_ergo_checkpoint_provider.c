@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,6 +126,17 @@ static void write_ejwf_header_file(const char *path,
 }
 
 int main(void) {
+    float lm_head_inputs[] = {
+        1.00390625f,
+        nextafterf(1.00390625f, INFINITY),
+        -1.00390625f,
+    };
+    ergo_checkpoint_model_test_round_lm_head_input(
+            lm_head_inputs, sizeof(lm_head_inputs) / sizeof(lm_head_inputs[0]));
+    assert(lm_head_inputs[0] == 1.0f); /* exact midpoint rounds to even */
+    assert(lm_head_inputs[1] == 1.0078125f);
+    assert(lm_head_inputs[2] == -1.0f);
+
     char norm_path[128], package_root[128], overrides_path[160];
     char layer_path[192], ejwf_path[256];
     long pid = (long)getpid();

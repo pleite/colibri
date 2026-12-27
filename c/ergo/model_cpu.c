@@ -410,24 +410,38 @@ int ergo_model_cpu_teacher_forced(ergo_model_cpu_t *model,
     return 0;
 }
 
-int ergo_model_cpu_greedy_stream(ergo_model_cpu_t *model,
-                                 const uint32_t *prompt_ids, size_t prompt_count,
-                                 size_t max_new_tokens,
-                                 const uint32_t *eos_token_ids, size_t eos_count,
-                                 ergo_model_cpu_token_fn on_token,
-                                 void *callback_user, size_t *output_count) {
+static int greedy_stream_impl(ergo_model_cpu_t *model,
+                              const uint32_t *prompt_ids, size_t prompt_count,
+                              size_t max_new_tokens,
+                              const uint32_t *eos_token_ids, size_t eos_count,
+                              int64_t expected_next_id,
+                              ergo_model_cpu_token_fn on_token,
+                              void *callback_user, size_t *output_count) {
     if (output_count) *output_count = 0;
     if (!model || !output_count || !on_token || prompt_count == 0 ||
         !validate_token_sequence(model, prompt_ids, prompt_count) ||
         (eos_count && !eos_token_ids) ||
+        !valid_expected(model, expected_next_id) ||
         prompt_count > model->config.max_context ||
         max_new_tokens > model->config.max_context - prompt_count) return -1;
     for (size_t i = 0; i < eos_count; ++i)
         if (!valid_token(model, eos_token_ids[i])) return -1;
 
+    int64_t *prompt_targets = NULL;
+    if (expected_next_id >= 0) {
+        size_t bytes;
+        if (!checked_mul(prompt_count, sizeof(*prompt_targets), &bytes)) return -1;
+        prompt_targets = malloc(bytes);
+        if (!prompt_targets) return -1;
+        for (size_t i = 0; i < prompt_count; ++i)
+            prompt_targets[i] = expected_next_id;
+    }
+
     uint32_t next_token = 0;
-    if (ergo_model_cpu_prefill(model, prompt_ids, prompt_count, NULL,
-            &next_token) != 0) return -1;
+    int prefill_result = ergo_model_cpu_prefill(model, prompt_ids, prompt_count,
+            prompt_targets, &next_token);
+    free(prompt_targets);
+    if (prefill_result != 0) return -1;
     for (size_t step = 0; step < max_new_tokens; ++step) {
         (*output_count)++;
         int callback_result = on_token(callback_user, next_token, step);
@@ -436,10 +450,33 @@ int ergo_model_cpu_greedy_stream(ergo_model_cpu_t *model,
         if (callback_result != ERGO_MODEL_CPU_STREAM_CONTINUE) return -1;
         if (token_is_eos(next_token, eos_token_ids, eos_count) ||
             step + 1 == max_new_tokens) break;
-        if (ergo_model_cpu_decode_one(model, next_token, -1, &next_token) != 0)
-            return -1;
+        if (ergo_model_cpu_decode_one(model, next_token, expected_next_id,
+                &next_token) != 0) return -1;
     }
     return 0;
+}
+
+int ergo_model_cpu_greedy_stream(ergo_model_cpu_t *model,
+                                 const uint32_t *prompt_ids, size_t prompt_count,
+                                 size_t max_new_tokens,
+                                 const uint32_t *eos_token_ids, size_t eos_count,
+                                 ergo_model_cpu_token_fn on_token,
+                                 void *callback_user, size_t *output_count) {
+    return greedy_stream_impl(model, prompt_ids, prompt_count, max_new_tokens,
+            eos_token_ids, eos_count, -1, on_token, callback_user, output_count);
+}
+
+int ergo_model_cpu_greedy_stream_with_target_logit(
+                                 ergo_model_cpu_t *model,
+                                 const uint32_t *prompt_ids, size_t prompt_count,
+                                 size_t max_new_tokens,
+                                 const uint32_t *eos_token_ids, size_t eos_count,
+                                 int64_t expected_next_id,
+                                 ergo_model_cpu_token_fn on_token,
+                                 void *callback_user, size_t *output_count) {
+    return greedy_stream_impl(model, prompt_ids, prompt_count, max_new_tokens,
+            eos_token_ids, eos_count, expected_next_id, on_token, callback_user,
+            output_count);
 }
 
 typedef struct {

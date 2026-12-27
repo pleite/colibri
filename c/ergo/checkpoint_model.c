@@ -116,6 +116,21 @@ static inline float bf16_to_f32_fast(uint16_t value) {
     return out;
 }
 
+static inline float round_to_bf16_f32(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return bf16_to_f32_fast((uint16_t)(bits >> 16));
+}
+
+#ifdef ERGO_CHECKPOINT_MODEL_TEST_HOOKS
+void ergo_checkpoint_model_test_round_lm_head_input(float *values, size_t count) {
+    if (!values) return;
+    for (size_t i = 0; i < count; ++i)
+        values[i] = round_to_bf16_f32(values[i]);
+}
+#endif
+
 static int finite_bf16_data(const uint16_t *values, size_t count) {
     if (!values) return 0;
     for (size_t i = 0; i < count; ++i)
@@ -1691,7 +1706,9 @@ static int logits(void *opaque, uint64_t first_position, const float *hidden,
         float inv = 1.0f / sqrtf(sum_sq / (float)ERGO_HIDDEN + ERGO_RMS_EPS);
         for (size_t h = 0; h < ERGO_HIDDEN; ++h)
             normalized[row * ERGO_HIDDEN + h] =
-                (hidden[row * ERGO_HIDDEN + h] * inv) * checkpoint->final_norm_f32[h];
+                round_to_bf16_f32(
+                    (hidden[row * ERGO_HIDDEN + h] * inv) *
+                    checkpoint->final_norm_f32[h]);
         greedy_ids[row] = 0;
         checkpoint->last_target_valid[first_position + row] = 0;
         checkpoint->last_target_logit[first_position + row] = 0.0f;
