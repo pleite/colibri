@@ -818,6 +818,102 @@ static void fill_test_mxfp4_view(ergo_ejwf_mxfp4_view_t *view,
     view->packed_bytes = 2176;
 }
 
+static void test_set_mxfp4_block(uint8_t *packed, size_t columns,
+                                 size_t row, size_t block_column,
+                                 uint8_t code) {
+    for (size_t i = 0; i < ERGO_EJWF_MXFP4_BLOCK_VALUES; ++i)
+        test_set_nibble(packed,
+            row * columns + block_column * ERGO_EJWF_MXFP4_BLOCK_VALUES + i,
+            code);
+}
+
+static int test_mxfp4_gpu_decode_oracle(
+    ergo_rocm_backend_t *backend, const uint8_t config_sha256[32],
+    const uint8_t index_sha256[32]) {
+    constexpr size_t hidden = 32, intermediate = 64, rank = 32;
+    constexpr size_t hidden_rank = hidden * rank;
+    constexpr size_t rank_intermediate = rank * intermediate;
+    constexpr size_t packed_up_bytes = hidden_rank / 2;
+    constexpr size_t up_scale_bytes = hidden_rank / 32;
+    constexpr size_t packed_shared_bytes = rank_intermediate / 2;
+    constexpr size_t shared_scale_bytes = rank_intermediate / 32;
+    constexpr size_t packed_down_bytes = hidden_rank / 2;
+    constexpr size_t packed_bytes = 2176;
+    const uint8_t scales[] = {0, 126, 127, 128, 254};
+    uint8_t payload[packed_bytes], invalid_payload[packed_bytes];
+    ergo_ejwf_mxfp4_view_t view;
+    fill_test_mxfp4_view(&view, payload, 23);
+    memcpy(view.header.config_sha256, config_sha256, 32);
+    memcpy(view.header.index_sha256, index_sha256, 32);
+
+    uint8_t *up_scale = payload + packed_up_bytes;
+    uint8_t *shared = up_scale + up_scale_bytes;
+    uint8_t *shared_scale = shared + packed_shared_bytes;
+    uint8_t *down = shared_scale + shared_scale_bytes;
+    uint8_t *down_scale = down + packed_down_bytes;
+    for (size_t row = 0; row < hidden; ++row) {
+        up_scale[row] = scales[row % (sizeof(scales) / sizeof(scales[0]))];
+        down_scale[row] = scales[row % (sizeof(scales) / sizeof(scales[0]))];
+        if (up_scale[row] == 0)
+            test_set_mxfp4_block(payload, rank, row, 0, 7);
+        else if (up_scale[row] == 254)
+            test_set_mxfp4_block(payload, rank, row, 0, 1);
+        if (down_scale[row] == 0)
+            test_set_mxfp4_block(down, hidden, row, 0, 7);
+        else if (down_scale[row] == 254)
+            test_set_mxfp4_block(down, hidden, row, 0, 1);
+    }
+    for (size_t block = 0; block < shared_scale_bytes; ++block) {
+        shared_scale[block] = scales[block % (sizeof(scales) / sizeof(scales[0]))];
+        if (shared_scale[block] == 0)
+            test_set_mxfp4_block(shared, intermediate, block / 2,
+                block % 2, 7);
+        else if (shared_scale[block] == 254)
+            test_set_mxfp4_block(shared, intermediate, block / 2,
+                block % 2, 1);
+    }
+    view.header.payload_crc32 = ergo_ejwf_mxfp4_crc32(payload, sizeof(payload));
+    view.header.payload_crc_valid = 1;
+
+    uint16_t expected_up[hidden_rank], actual_up[hidden_rank];
+    uint16_t expected_shared[rank_intermediate], actual_shared[rank_intermediate];
+    uint16_t expected_down[hidden_rank], actual_down[hidden_rank];
+    if (ergo_ejwf_mxfp4_decode_reference(&view, expected_up, expected_shared,
+            expected_down) != 0) {
+        fprintf(stderr, "EJWF-MXFP4 CPU decode edge reference failed\n");
+        return -1;
+    }
+    if (ergo_rocm_backend_test_decode_mxfp4(backend, &view,
+            actual_up, hidden_rank, actual_shared, rank_intermediate,
+            actual_down, hidden_rank) != 0) {
+        fprintf(stderr, "EJWF-MXFP4 GPU decode edge helper failed\n");
+        return -1;
+    }
+    if (memcmp(actual_up, expected_up, sizeof(actual_up)) != 0 ||
+        memcmp(actual_shared, expected_shared, sizeof(actual_shared)) != 0 ||
+        memcmp(actual_down, expected_down, sizeof(actual_down)) != 0) {
+        fprintf(stderr, "EJWF-MXFP4 GPU decode differs from CPU BF16 oracle\n");
+        return -1;
+    }
+
+    memcpy(invalid_payload, payload, sizeof(payload));
+    invalid_payload[packed_up_bytes] = 255;
+    ergo_ejwf_mxfp4_view_t invalid_view = view;
+    invalid_view.packed_data = invalid_payload;
+    ergo_compute_backend_stats_t before, after;
+    if (ergo_rocm_backend_get_stats(backend, &before) != 0 ||
+        ergo_rocm_backend_test_decode_mxfp4(backend, &invalid_view,
+            actual_up, hidden_rank, actual_shared, rank_intermediate,
+            actual_down, hidden_rank) == 0 ||
+        ergo_rocm_backend_get_stats(backend, &after) != 0 ||
+        before.device_bytes_current != after.device_bytes_current ||
+        before.transient_bytes_current != after.transient_bytes_current) {
+        fprintf(stderr, "EJWF-MXFP4 invalid scale was not rejected before staging\n");
+        return -1;
+    }
+    return 0;
+}
+
 static int mxfp4_reference(const ergo_ejwf_mxfp4_view_t *view,
                            const uint16_t *inputs, size_t rows,
                            float *output) {
@@ -933,6 +1029,11 @@ static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
     if (!backend) return -1;
     ergo_compute_backend_t api = ergo_rocm_backend_interface(backend);
     ergo_compute_backend_stats_t stats;
+    if (test_mxfp4_gpu_decode_oracle(backend, config_sha256,
+            index_sha256) != 0) {
+        ergo_rocm_backend_destroy(backend);
+        return -5;
+    }
     if (!api.ejwf_mxfp4_factor_cache_pin ||
         !api.ejwf_mxfp4_factor_cache_unpin ||
         api.ejwf_mxfp4_factor_cache_pin(api.user, &view_a.header) != 0 ||

@@ -225,10 +225,15 @@ ERGO_ROCM10_DEVEL ?= $(ERGO_ROCM10_VENV)/lib/python3.12/site-packages/_rocm_sdk_
 ERGO_ROCM10_CORE ?= $(ERGO_ROCM10_VENV)/lib/python3.12/site-packages/_rocm_sdk_core
 ERGO_ROCM10_ENV = HIP_PATH=$(ERGO_ROCM10_DEVEL) ROCM_PATH=$(ERGO_ROCM10_DEVEL) CPATH=$(ERGO_ROCM10_CORE)/include:$(ERGO_ROCM10_CORE)/hsa/include CPLUS_INCLUDE_PATH=$(ERGO_ROCM10_CORE)/include:$(ERGO_ROCM10_CORE)/hsa/include
 
+ERGO_ROCM10_LINEAR_BUILD_DIR ?= $(ERGO_ROCM10_BUILD_DIR)/linear
+ERGO_ROCM10_LINEAR_FORMAT_OBJS = $(ERGO_ROCM10_LINEAR_BUILD_DIR)/ejwf_mxfp4_v1.o $(ERGO_ROCM10_LINEAR_BUILD_DIR)/ejwf_v1.o
 .PHONY: ergo-rocm10-linear-test
-ergo-rocm10-linear-test: tests/test_ergo_rocm_linear.hip ergo/rocm_linear.hip ergo/rocm_linear.h ergo/compute_backend.h
+ergo-rocm10-linear-test: tests/test_ergo_rocm_linear.hip ergo/rocm_linear.hip ergo/rocm_linear.h ergo/compute_backend.h ergo/formats/ejwf_mxfp4_v1.c ergo/formats/ejwf_mxfp4_v1.h ergo/formats/ejwf_v1.c ergo/formats/ejwf_v1.h
 	@test -x "$(ERGO_ROCM10_HIPCC)" || { echo "ROCm 10.2 hipcc not found: set ERGO_ROCM10_VENV or ERGO_ROCM10_HIPCC" >&2; exit 2; }
-	$(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 -DERGO_ROCM_TEST_HOOKS -I. tests/test_ergo_rocm_linear.hip ergo/rocm_linear.hip -o tests/test_ergo_rocm_linear$(EXE)
+	@mkdir -p "$(ERGO_ROCM10_LINEAR_BUILD_DIR)"
+	$(CC) $(CFLAGS) -fPIC -I. -Iergo/formats -c ergo/formats/ejwf_mxfp4_v1.c -o "$(ERGO_ROCM10_LINEAR_BUILD_DIR)/ejwf_mxfp4_v1.o"
+	$(CC) $(CFLAGS) -fPIC -I. -Iergo/formats -c ergo/formats/ejwf_v1.c -o "$(ERGO_ROCM10_LINEAR_BUILD_DIR)/ejwf_v1.o"
+	$(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 -DERGO_ROCM_TEST_HOOKS -I. -x hip tests/test_ergo_rocm_linear.hip ergo/rocm_linear.hip -x none $(ERGO_ROCM10_LINEAR_FORMAT_OBJS) -lm -o tests/test_ergo_rocm_linear$(EXE)
 	./tests/test_ergo_rocm_linear$(EXE)
 
 ERGO_ROCM10_BUILD_DIR ?= $(CURDIR)/build/ergo-rocm10

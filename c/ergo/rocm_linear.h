@@ -45,6 +45,11 @@ int ergo_rocm_backend_test_fail_mxfp4_moe_after_enqueue(
     ergo_rocm_backend_t *backend);
 uint64_t ergo_rocm_backend_test_mxfp4_moe_abort_calls(
     const ergo_rocm_backend_t *backend);
+int ergo_rocm_backend_test_decode_mxfp4(
+    ergo_rocm_backend_t *backend, const ergo_ejwf_mxfp4_view_t *view,
+    uint16_t *a_up_bf16, size_t a_up_capacity,
+    uint16_t *b_shared_bf16, size_t b_shared_capacity,
+    uint16_t *a_down_t_bf16, size_t a_down_t_capacity);
 #endif
 
 #ifdef __cplusplus

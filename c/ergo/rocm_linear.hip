@@ -630,6 +630,18 @@ __device__ static float mxfp4_e2m1_value(uint8_t code) {
     return (code & 8u) ? -value : value;
 }
 
+__device__ static uint16_t ejwf_mxfp4_dequant_bf16_value(
+    const uint8_t *packed, const uint8_t *scales, size_t columns,
+    size_t row, size_t column) {
+    const uint8_t packed_byte = packed[row * (columns / 2) + column / 2];
+    const uint8_t code = (uint8_t)((packed_byte >> ((column & 1u) * 4u)) & 0x0fu);
+    const uint8_t scale_byte =
+        scales[row * (columns / ERGO_EJWF_MXFP4_BLOCK_VALUES) +
+               column / ERGO_EJWF_MXFP4_BLOCK_VALUES];
+    const float scale = ldexpf(1.0f, (int)scale_byte - 127);
+    return f32_to_bf16_device(mxfp4_e2m1_value(code) * scale);
+}
+
 /* Decode one linear matrix position. A-downT writes its transpose so the
  * factor buffer matches the runtime [hidden,rank] layout. */
 __device__ static void ejwf_mxfp4_decode_element(
@@ -637,15 +649,9 @@ __device__ static void ejwf_mxfp4_decode_element(
     size_t rows, size_t columns, size_t index, int transpose) {
     const size_t row = index / columns;
     const size_t column = index % columns;
-    const uint8_t packed_byte = packed[row * (columns / 2) + column / 2];
-    const uint8_t code = (uint8_t)((packed_byte >> ((column & 1u) * 4u)) & 0x0fu);
-    const uint8_t scale_byte =
-        scales[row * (columns / ERGO_EJWF_MXFP4_BLOCK_VALUES) +
-               column / ERGO_EJWF_MXFP4_BLOCK_VALUES];
-    const float scale = ldexpf(1.0f, (int)scale_byte - 127);
-    const float value = mxfp4_e2m1_value(code) * scale;
     const size_t output_index = transpose ? column * rows + row : index;
-    output[output_index] = f32_to_bf16_device(value);
+    output[output_index] = ejwf_mxfp4_dequant_bf16_value(
+        packed, scales, columns, row, column);
 }
 
 /* Decode the three factor matrices in one launch: up [hidden,rank], shared
@@ -1452,6 +1458,69 @@ extern "C" int ergo_rocm_backend_test_launch_tiled_linear(
             device_input, device_weights, device_output, rows, input_width,
             output_width, weight_layout);
     return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int ergo_rocm_backend_test_decode_mxfp4(
+    ergo_rocm_backend_t *backend, const ergo_ejwf_mxfp4_view_t *view,
+    uint16_t *a_up_bf16, size_t a_up_capacity,
+    uint16_t *b_shared_bf16, size_t b_shared_capacity,
+    uint16_t *a_down_t_bf16, size_t a_down_t_capacity) {
+    size_t packed_bytes = 0, factor_bytes = 0;
+    size_t hidden_rank = 0, rank_intermediate = 0;
+    size_t total = 0, blocks = 0;
+    const size_t threads = 256;
+    uint16_t *decoded_up = NULL, *decoded_down = NULL, *decoded_shared = NULL;
+    if (!backend || !view || !view->packed_data || !a_up_bf16 ||
+        !b_shared_bf16 || !a_down_t_bf16 ||
+        ergo_ejwf_mxfp4_validate_view_structure(view) != 0 ||
+        !ejwf_mxfp4_device_sizes(&view->header, &packed_bytes, &factor_bytes,
+            &hidden_rank, &rank_intermediate) ||
+        view->packed_bytes != packed_bytes || a_up_capacity < hidden_rank ||
+        b_shared_capacity < rank_intermediate ||
+        a_down_t_capacity < hidden_rank ||
+        factor_bytes % sizeof(uint16_t) != 0 ||
+        hipSetDevice(backend->device) != hipSuccess) return -1;
+
+    void *device_packed = NULL;
+    void *device_factors = NULL;
+    int result = -1;
+    if (allocate_transient_device(backend, &device_packed, packed_bytes) != 0 ||
+        allocate_transient_device(backend, &device_factors, factor_bytes) != 0)
+        goto cleanup;
+    if (hipMemcpy(device_packed, view->packed_data, packed_bytes,
+            hipMemcpyHostToDevice) != hipSuccess) goto cleanup;
+
+    total = factor_bytes / sizeof(uint16_t);
+    if (total == 0 || total > SIZE_MAX - (threads - 1)) goto cleanup;
+    blocks = (total + threads - 1) / threads;
+    if (blocks == 0 || blocks > UINT_MAX) goto cleanup;
+    decoded_up = static_cast<uint16_t *>(device_factors);
+    decoded_down = decoded_up + hidden_rank;
+    decoded_shared = decoded_down + hidden_rank;
+    hipLaunchKernelGGL(ejwf_mxfp4_decode_fused_kernel,
+        dim3((unsigned int)blocks), dim3((unsigned int)threads), 0, 0,
+        static_cast<const uint8_t *>(device_packed), decoded_up, decoded_down,
+        decoded_shared, view->header.hidden, view->header.intermediate,
+        view->header.rank);
+    if (hipGetLastError() != hipSuccess ||
+        hipDeviceSynchronize() != hipSuccess) goto cleanup;
+    if (hipMemcpy(a_up_bf16, decoded_up, hidden_rank * sizeof(uint16_t),
+            hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(b_shared_bf16, decoded_shared,
+            rank_intermediate * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(a_down_t_bf16, decoded_down,
+            hidden_rank * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess)
+        goto cleanup;
+    result = 0;
+
+cleanup:
+    if (device_factors &&
+        free_transient_device(backend, device_factors, factor_bytes) != 0)
+        result = -1;
+    if (device_packed &&
+        free_transient_device(backend, device_packed, packed_bytes) != 0)
+        result = -1;
+    return result;
 }
 #endif
 

@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define ERGO_EJWF_MXFP4_VERSION 1u
 #define ERGO_EJWF_MXFP4_DTYPE_E2M1_E8M0 1u
 #define ERGO_EJWF_MXFP4_METHOD_RELU2 1u
@@ -64,5 +68,9 @@ int ergo_ejwf_mxfp4_decode_reference(
     const ergo_ejwf_mxfp4_view_t *view,
     uint16_t *a_up_bf16, uint16_t *b_shared_bf16,
     uint16_t *a_down_t_bf16);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
