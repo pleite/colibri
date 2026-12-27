@@ -97,8 +97,10 @@ static void rope_head(uint16_t *values, uint64_t position,
         float exponent = (float)even / (float)head_dim;
         float inv_freq_f32 = 1.0f / powf((float)theta, exponent);
         double angle = (double)position * (double)inv_freq_f32;
-        float cos_value = bf16_to_f32(f32_to_bf16((float)cos(angle)));
-        float sin_value = bf16_to_f32(f32_to_bf16((float)sin(angle)));
+        /* ErgoRotaryEmbedding keeps cos/sin in FP32; only the rotated Q/K
+         * values are rounded back to BF16. */
+        float cos_value = (float)cos(angle);
+        float sin_value = (float)sin(angle);
         float x0 = bf16_to_f32(values[even]);
         float x1 = bf16_to_f32(values[even + 1]);
         values[even] = f32_to_bf16(x0 * cos_value - x1 * sin_value);
@@ -305,7 +307,11 @@ static int ergo_attention_forward_impl(const ergo_attention_shape_t *shape,
                 for (size_t d = 0; d < shape->head_dim; ++d)
                     dot += bf16_to_f32(q[q_head * shape->head_dim + d]) *
                            bf16_to_f32(key[d]);
-                scores[entry] = bf16_to_f32(f32_to_bf16(dot * attention_scale));
+                /* HF eager attention's BF16 matmul result is rounded before
+                 * the BF16 scaled-score multiply. Preserve both boundaries. */
+                float dot_bf16 = bf16_to_f32(f32_to_bf16(dot));
+                scores[entry] = bf16_to_f32(
+                        f32_to_bf16(dot_bf16 * attention_scale));
                 if (!isfinite(scores[entry])) goto cleanup;
                 if (scores[entry] > max_score) max_score = scores[entry];
                 allowed++;

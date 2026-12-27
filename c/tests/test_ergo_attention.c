@@ -104,8 +104,8 @@ static void rope_pair(uint16_t *x, uint64_t position, double theta) {
         float exponent = (float)even / (float)D;
         float inv_f32 = 1.0f / powf((float)theta, exponent);
         double angle = (double)position * (double)inv_f32;
-        float cosine = from_bf16(to_bf16((float)cos(angle)));
-        float sine = from_bf16(to_bf16((float)sin(angle)));
+        float cosine = (float)cos(angle);
+        float sine = (float)sin(angle);
         float a = from_bf16(x[even]);
         float b = from_bf16(x[even + 1]);
         x[even] = to_bf16(a * cosine - b * sine);
@@ -173,7 +173,8 @@ static void reference_attention(const ergo_attention_shape_t *s,
                 float dot = 0.0f;
                 for (size_t d = 0; d < D; ++d)
                     dot += from_bf16(q[qh * D + d]) * from_bf16(cache->k[j][kvh * D + d]);
-                scores[j] = from_bf16(to_bf16(dot * scaling));
+                float dot_bf16 = from_bf16(to_bf16(dot));
+                scores[j] = from_bf16(to_bf16(dot_bf16 * scaling));
                 if (scores[j] > max_score) max_score = scores[j];
                 allowed++;
             }
