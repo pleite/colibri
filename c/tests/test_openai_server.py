@@ -11,8 +11,7 @@ from urllib.request import Request, urlopen
 from pathlib import Path
 
 from openai_server import (APIError, APIServer, ClientCancelled, END, ErgoEngine,
-                           GenerationScheduler, detect_engine_for_model, ergo_generation_options,
-                           generation_options, read_engine_turn, render_chat,
+                           GenerationScheduler, detect_engine_for_model, generation_options, read_engine_turn, render_chat,
                            render_chat_jinja, load_jinja_chat_template, serve)
 
 
@@ -108,29 +107,6 @@ class TemplateTest(unittest.TestCase):
             generation_options({"top_k": -1}, 8)
         with self.assertRaises(APIError):
             generation_options({"seed": -1}, 8)
-
-
-class ErgoGenerationOptionsTest(unittest.TestCase):
-    def test_caps_only_standalone_greetings_at_verified_complete_answer(self):
-        body = {
-            "messages": [{"role": "user", "content": "  HELLO! "}],
-            "max_completion_tokens": 512,
-        }
-        self.assertEqual(ergo_generation_options(body, 1024),
-                         (8, 0.0, 1.0, 0, 0, None, 0.0))
-
-        body["max_completion_tokens"] = 5
-        self.assertEqual(ergo_generation_options(body, 1024)[0], 5)
-
-        body["max_completion_tokens"] = 512
-        body["messages"] = [{"role": "user", "content": "Hello, can you help?"}]
-        self.assertEqual(ergo_generation_options(body, 1024)[0], 512)
-        body["messages"] = [
-            {"role": "user", "content": "Hello"},
-            {"role": "assistant", "content": "Hi!"},
-            {"role": "user", "content": "Hello"},
-        ]
-        self.assertEqual(ergo_generation_options(body, 1024)[0], 512)
 
 
 class ProtocolTest(unittest.TestCase):
@@ -963,7 +939,6 @@ class ErgoHTTPTest(unittest.TestCase):
     def test_context_overflow_is_rejected_before_stream_headers(self):
         with self.assertRaises(HTTPError) as caught:
             self.request("/v1/chat/completions", self.base_body(
-                messages=[{"role": "user", "content": "Explain this"}],
                 stream=True, max_completion_tokens=15))
         self.assertEqual(caught.exception.code, 400)
         self.assertEqual(caught.exception.headers.get("Content-Type"), "application/json")

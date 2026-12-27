@@ -698,20 +698,7 @@ def ergo_generation_options(body, limit):
             raise APIError(400, f"Ergo supports greedy decoding only; `{name}` must be {default}.",
                            name, "unsupported_sampling")
         normalized[name] = default
-    options = generation_options(normalized, limit)
-    messages = body.get("messages")
-    turns = ([message for message in messages
-              if isinstance(message, dict)
-              and message.get("role") not in ("system", "developer")]
-             if isinstance(messages, list) else [])
-    if len(turns) == 1 and turns[0].get("role") == "user":
-        content = turns[0].get("content")
-        if isinstance(content, str) and content.strip().casefold().strip(" \t\r\n.!?,") in {
-                "hello", "hi", "hey"}:
-            # Full-model greedy trace: the complete greeting is 8 tokens, but
-            # EOS is not top-1; cap this standalone turn before it rambles.
-            return (min(options[0], 8), *options[1:])
-    return options
+    return generation_options(normalized, limit)
 
 
 
