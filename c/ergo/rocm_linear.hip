@@ -1260,6 +1260,33 @@ static int backend_ejwf_mxfp4_cache_unpin(
     return cache_unpin(backend, &cache_key, packed_bytes);
 }
 
+static int backend_ejwf_mxfp4_cache_ready(
+    void *user, const ergo_ejwf_mxfp4_header_t *header) {
+    ergo_rocm_backend_t *backend = static_cast<ergo_rocm_backend_t *>(user);
+    cache_key_t cache_key;
+    size_t packed_bytes = 0, factor_bytes = 0;
+    if (!backend || !make_ejwf_mxfp4_cache_key(backend, header, &cache_key,
+            &packed_bytes, &factor_bytes)) return -1;
+    (void)factor_bytes;
+    return cache_find_ready(backend, &cache_key, packed_bytes) ? 1 : 0;
+}
+
+#ifdef ERGO_ROCM_TEST_HOOKS
+extern "C" int ergo_rocm_backend_test_mxfp4_peek_unchanged(
+    ergo_rocm_backend_t *backend,
+    const ergo_ejwf_mxfp4_header_t *header, int expected_ready) {
+    if (!backend || !header) return -1;
+    ergo_rocm_backend_t *snapshot =
+        static_cast<ergo_rocm_backend_t *>(malloc(sizeof(*backend)));
+    if (!snapshot) return -1;
+    memcpy(snapshot, backend, sizeof(*backend));
+    int result = backend_ejwf_mxfp4_cache_ready(backend, header);
+    int unchanged = memcmp(snapshot, backend, sizeof(*backend)) == 0;
+    free(snapshot);
+    return result == expected_ready && unchanged ? 0 : -1;
+}
+#endif
+
 static int cache_remove_entry(ergo_rocm_backend_t *backend,
                                cache_entry_t *entry);
 
@@ -3287,6 +3314,7 @@ extern "C" ergo_compute_backend_t ergo_rocm_backend_interface(
         api.ejwf_factor_cache_unpin = backend_ejwf_cache_unpin;
         api.ejwf_mxfp4_factor_cache_pin = backend_ejwf_mxfp4_cache_pin;
         api.ejwf_mxfp4_factor_cache_unpin = backend_ejwf_mxfp4_cache_unpin;
+        api.ejwf_mxfp4_factor_cache_ready = backend_ejwf_mxfp4_cache_ready;
         api.ejwf_mxfp4_factor_cache_stage = backend_ejwf_mxfp4_factor_cache_stage;
         if (backend->integrated_gpu)
             api.ejwf_mxfp4_factor_cache_stage_buffer =

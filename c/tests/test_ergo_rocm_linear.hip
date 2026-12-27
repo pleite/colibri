@@ -1029,6 +1029,12 @@ static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
     if (!backend) return -1;
     ergo_compute_backend_t api = ergo_rocm_backend_interface(backend);
     ergo_compute_backend_stats_t stats;
+    if (!api.ejwf_mxfp4_factor_cache_ready ||
+        ergo_rocm_backend_test_mxfp4_peek_unchanged(
+            backend, &view_a.header, 0) != 0) {
+        ergo_rocm_backend_destroy(backend);
+        return -7;
+    }
     if (test_mxfp4_gpu_decode_oracle(backend, config_sha256,
             index_sha256) != 0) {
         ergo_rocm_backend_destroy(backend);
@@ -1053,7 +1059,9 @@ static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
         !api.ejwf_mxfp4_factor_cache_unpin ||
         api.ejwf_mxfp4_factor_cache_pin(api.user, &view_a.header) != 0 ||
         run_mxfp4_and_compare(&api, &view_a, input, 2) != 0 ||
-        api.ejwf_mxfp4_factor_cache_pin(api.user, &view_a.header) != 1) {
+        api.ejwf_mxfp4_factor_cache_pin(api.user, &view_a.header) != 1 ||
+        ergo_rocm_backend_test_mxfp4_peek_unchanged(
+            backend, &view_a.header, 1) != 0) {
         ergo_rocm_backend_destroy(backend);
         return -1;
     }

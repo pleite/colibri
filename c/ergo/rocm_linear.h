@@ -37,6 +37,9 @@ int ergo_rocm_backend_test_cache_hit_frequency(
     ergo_rocm_backend_t *backend, const ergo_compute_weight_key_t *key,
     size_t input_width, size_t output_width, int weight_layout,
     uint32_t *out_frequency);
+int ergo_rocm_backend_test_mxfp4_peek_unchanged(
+    ergo_rocm_backend_t *backend,
+    const ergo_ejwf_mxfp4_header_t *header, int expected_ready);
 int ergo_rocm_backend_test_launch_tiled_linear(
     const uint16_t *device_input, const uint16_t *device_weights,
     uint16_t *device_output, size_t rows, size_t input_width,

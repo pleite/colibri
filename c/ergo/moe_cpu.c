@@ -329,6 +329,11 @@ static int ejwf_mxfp4_moe_forward_resident(
     }
 
     size_t route_count = rows * shape->top_k;
+    ergo_ejwf_mxfp4_view_t prefetched_views[
+        ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
+    uint8_t prefetched_valid[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
+    size_t prefetched_count = 0;
+    int have_prefetched = 0;
     for (size_t offset = 0; offset < selected_count;) {
         size_t count = selected_count - offset;
         if (count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX)
@@ -339,7 +344,12 @@ static int ejwf_mxfp4_moe_forward_resident(
             int stage_status = 0;
             if (layer->stage_experts) {
                 stage_status = layer->stage_experts(provider_user,
-                    layer->layer_id, selected + offset, count, staged);
+                    layer->layer_id, selected + offset, count,
+                    have_prefetched && prefetched_count == count
+                        ? prefetched_views : NULL,
+                    have_prefetched && prefetched_count == count
+                        ? prefetched_valid : NULL,
+                    staged);
             } else if (layer->stage_expert) {
                 for (size_t i = 0; i < count; ++i)
                     staged[i] = layer->stage_expert(provider_user,
@@ -347,6 +357,8 @@ static int ejwf_mxfp4_moe_forward_resident(
             }
             if (stage_status != 0) memset(staged, 0, count);
         }
+        have_prefetched = 0;
+        prefetched_count = 0;
         size_t staged_count = 0;
         for (size_t i = 0; i < count; ++i) staged_count += staged[i] != 0;
         if (layer->record_stage_batch &&
@@ -357,6 +369,33 @@ static int ejwf_mxfp4_moe_forward_resident(
             trace->timing.stage_ns +=
                 elapsed_ns(stage_group_start, monotonic_ns());
 
+        uint32_t next_ids[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX];
+        size_t next_count = selected_count - offset - count;
+        if (next_count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX)
+            next_count = ERGO_EJWF_MXFP4_STAGE_BATCH_MAX;
+        int read_ahead_active = 0;
+        size_t payload_stride = 0, payload_bytes = 0;
+        uint8_t *payload_slot = NULL;
+        if (next_count > 0 && layer->prepare_read_ahead &&
+            layer->start_read_ahead && layer->join_read_ahead &&
+            layer->drain_read_ahead && backend->ejwf_mxfp4_factor_cache_stage_buffer) {
+            memcpy(next_ids, selected + offset + count,
+                   next_count * sizeof(next_ids[0]));
+            if (layer->prepare_read_ahead(provider_user, layer->layer_id,
+                    next_ids, next_count, &payload_stride) == 1 &&
+                checked_mul(next_count, payload_stride, &payload_bytes) &&
+                payload_bytes > 0 &&
+                backend->ejwf_mxfp4_factor_cache_stage_buffer(
+                    backend->user, payload_bytes, &payload_slot) == 0 &&
+                payload_slot &&
+                layer->start_read_ahead(provider_user, layer->layer_id,
+                    next_ids, next_count, payload_slot, payload_stride) == 0) {
+                read_ahead_active = 1;
+            } else {
+                layer->drain_read_ahead(provider_user, layer->layer_id);
+            }
+        }
+
         ergo_moe_expert_weights_t loaded[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX];
         ergo_ejwf_mxfp4_moe_expert_t group[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX];
         uint32_t group_route_indices[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX]
@@ -365,6 +404,7 @@ static int ejwf_mxfp4_moe_forward_resident(
         memset(loaded, 0, sizeof(loaded));
         memset(group, 0, sizeof(group));
         int group_ok = 1;
+        uint64_t forward_group_start = 0, forward_group_end = 0;
         for (size_t i = 0; i < count; ++i) {
             uint32_t expert_id = selected[offset + i];
             uint64_t load_start = trace ? monotonic_ns() : 0;
@@ -410,12 +450,42 @@ static int ejwf_mxfp4_moe_forward_resident(
         }
 
         if (group_ok) {
-            uint64_t forward_start = trace ? monotonic_ns() : 0;
+            forward_group_start = monotonic_ns();
             group_ok = backend->ejwf_mxfp4_moe_forward_group(backend->user,
                                                              group, count) == 0;
+            forward_group_end = monotonic_ns();
             if (trace)
                 trace->timing.expert_forward_ns +=
-                    elapsed_ns(forward_start, monotonic_ns());
+                    elapsed_ns(forward_group_start, forward_group_end);
+        }
+        if (read_ahead_active) {
+            uint64_t worker_start_ns = 0, worker_end_ns = 0, bytes_read = 0;
+            int join_status = layer->join_read_ahead(provider_user,
+                layer->layer_id, prefetched_views, prefetched_valid,
+                next_count, &worker_start_ns, &worker_end_ns, &bytes_read);
+            if (join_status == 0) {
+                uint64_t worker_ns = elapsed_ns(worker_start_ns, worker_end_ns);
+                uint64_t overlap_start = worker_start_ns > forward_group_start
+                    ? worker_start_ns : forward_group_start;
+                uint64_t overlap_end = worker_end_ns < forward_group_end
+                    ? worker_end_ns : forward_group_end;
+                uint64_t overlap_ns = elapsed_ns(overlap_start, overlap_end);
+                size_t successful_reads = 0;
+                for (size_t i = 0; i < next_count; ++i)
+                    successful_reads += prefetched_valid[i] != 0;
+                if (trace) {
+                    trace->timing.provider_read_ahead_ns += worker_ns;
+                    trace->timing.provider_read_ahead_forward_group_overlap_ns +=
+                        overlap_ns;
+                }
+                if (layer->record_read_ahead)
+                    layer->record_read_ahead(provider_user, layer->layer_id,
+                        worker_ns, overlap_ns, bytes_read, successful_reads);
+                have_prefetched = 1;
+                prefetched_count = next_count;
+            } else {
+                layer->drain_read_ahead(provider_user, layer->layer_id);
+            }
         }
         if (!group_ok) {
             /* The group callback guarantees that its outstanding work is
@@ -693,7 +763,7 @@ static int ergo_moe_forward_impl(const ergo_moe_shape_t *shape,
                     batch_count = ERGO_EJWF_MXFP4_STAGE_BATCH_MAX;
                 memset(stage_results + offset, 0, batch_count);
                 if (layer->stage_experts(provider_user, layer->layer_id,
-                        selected_ids + offset, batch_count,
+                        selected_ids + offset, batch_count, NULL, NULL,
                         stage_results + offset) != 0)
                     memset(stage_results + offset, 0, batch_count);
                 offset += batch_count;

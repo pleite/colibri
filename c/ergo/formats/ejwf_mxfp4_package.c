@@ -244,6 +244,12 @@ static int get_mxfp4_layer_file(ergo_weight_provider_t *provider, int layer,
     return 0;
 }
 
+int ergo_weight_provider_prepare_ejwf_mxfp4_layer(
+    ergo_weight_provider_t *provider, int layer) {
+    shards *file = NULL;
+    return get_mxfp4_layer_file(provider, layer, &file);
+}
+
 int ergo_weight_provider_advise_ejwf_mxfp4(
     ergo_weight_provider_t *provider, int layer, int expert_id,
     size_t *advised_bytes) {

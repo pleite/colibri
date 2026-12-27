@@ -72,8 +72,12 @@ static int record_stage(void *opaque, int layer, uint32_t expert_id) {
 
 static int record_stage_experts(void *opaque, int layer,
                                 const uint32_t *expert_ids, size_t count,
+                                const ergo_ejwf_mxfp4_view_t *prefetched_views,
+                                const uint8_t *prefetched_valid,
                                 uint8_t *staged) {
     fixture_provider_t *provider = opaque;
+    (void)prefetched_views;
+    (void)prefetched_valid;
     if (layer != 1 || !expert_ids || !staged ||
         count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX) return -1;
     provider->stage_batch_calls++;
@@ -308,8 +312,13 @@ static void release_stage_batch_expert(void *opaque,
 
 static int stage_batch_experts_fixture(void *opaque, int layer_id,
                                        const uint32_t *expert_ids,
-                                       size_t count, uint8_t *staged) {
+                                       size_t count,
+                                       const ergo_ejwf_mxfp4_view_t *prefetched_views,
+                                       const uint8_t *prefetched_valid,
+                                       uint8_t *staged) {
     stage_batch_fixture_t *p = opaque;
+    (void)prefetched_views;
+    (void)prefetched_valid;
     if (layer_id != 1 || !expert_ids || !staged || count == 0 ||
         count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX ||
         p->stage_batch_calls >= 2) return -1;

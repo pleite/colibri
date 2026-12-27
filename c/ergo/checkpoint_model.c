@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 #include <sys/types.h>
 
 #define ERGO_HIDDEN 8192
@@ -60,6 +61,21 @@ typedef struct {
     float *moe_gate;
     size_t stage_batch_selected_factor_bytes;
     size_t stage_batch_staged_factor_bytes;
+    pthread_t read_ahead_thread;
+    int read_ahead_active;
+    size_t read_ahead_count;
+    size_t read_ahead_stride;
+    uint32_t read_ahead_ids[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX];
+    uint8_t read_ahead_should_read[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX];
+    size_t read_ahead_slot_indices[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX];
+    size_t read_ahead_read_count;
+    uint8_t *read_ahead_slot;
+    ergo_ejwf_mxfp4_view_t read_ahead_views[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX];
+    uint8_t read_ahead_valid[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX];
+    uint64_t read_ahead_start_ns;
+    uint64_t read_ahead_end_ns;
+    uint64_t read_ahead_bytes;
+    uint64_t read_ahead_provider_read_span_sum_ns;
 } ergo_checkpoint_layer_storage_t;
 
 static int checked_mul(size_t a, size_t b, size_t *out) {
@@ -182,6 +198,10 @@ static int load_f32(ergo_checkpoint_model_t *checkpoint, const char *name,
 
 static void free_layer_storage(ergo_checkpoint_layer_storage_t *storage) {
     if (!storage) return;
+    if (storage->read_ahead_active) {
+        (void)pthread_join(storage->read_ahead_thread, NULL);
+        storage->read_ahead_active = 0;
+    }
     ergo_checkpoint_model_t *owner = storage->owner;
     const ergo_compute_backend_t *backend = owner ? owner->compute_backend : NULL;
 #define UNPIN_CACHED(flag, tensor, in_width, out_width, layout) \
@@ -396,7 +416,22 @@ static int prefetch_expert(void *opaque, int layer_id, uint32_t expert_id);
 static int stage_expert(void *opaque, int layer_id, uint32_t expert_id);
 static int stage_experts(void *opaque, int layer_id,
                          const uint32_t *expert_ids, size_t count,
-                         uint8_t *staged);
+                         const ergo_ejwf_mxfp4_view_t *prefetched_views,
+                         const uint8_t *prefetched_valid, uint8_t *staged);
+static int prepare_read_ahead(void *opaque, int layer_id,
+                              const uint32_t *expert_ids, size_t count,
+                              size_t *payload_stride);
+static int start_read_ahead(void *opaque, int layer_id,
+                            const uint32_t *expert_ids, size_t count,
+                            uint8_t *payload_slot, size_t payload_stride);
+static int join_read_ahead(void *opaque, int layer_id,
+                           ergo_ejwf_mxfp4_view_t *views, uint8_t *valid,
+                           size_t count, uint64_t *worker_start_ns,
+                           uint64_t *worker_end_ns, uint64_t *bytes_read);
+static void drain_read_ahead(void *opaque, int layer_id);
+static void record_read_ahead(void *opaque, int layer_id, uint64_t worker_ns,
+                              uint64_t overlap_ns, uint64_t bytes_read,
+                              size_t successful_reads);
 static void release_staged_expert(void *opaque, int layer_id,
                                   uint32_t expert_id);
 static void record_stage_batch(void *opaque, int layer_id,
@@ -732,21 +767,15 @@ static int prefetch_expert(void *opaque, int layer_id, uint32_t expert_id) {
         return 0;
     }
     const ergo_compute_backend_t *backend = checkpoint->compute_backend;
-    if (backend && backend->ejwf_mxfp4_factor_cache_pin) {
-        int cached = backend->ejwf_mxfp4_factor_cache_pin(backend->user,
-                                                           &header);
+    if (backend && backend->ejwf_mxfp4_factor_cache_ready) {
+        int cached = backend->ejwf_mxfp4_factor_cache_ready(backend->user,
+                                                             &header);
         if (cached < 0) {
             checkpoint->prefetch_failures++;
             checkpoint->prefetch_advice_cache_check_failures++;
             return 0;
         }
         if (cached == 1) {
-            if (!backend->ejwf_mxfp4_factor_cache_unpin ||
-                backend->ejwf_mxfp4_factor_cache_unpin(backend->user,
-                    &header) != 0) {
-                checkpoint->prefetch_failures++;
-                checkpoint->prefetch_advice_unpin_failures++;
-            }
             checkpoint->prefetch_cache_skips++;
             return 0;
         }
@@ -769,6 +798,165 @@ static int prefetch_expert(void *opaque, int layer_id, uint32_t expert_id) {
     checkpoint->layer_prefetch_advice_calls[layer_id]++;
     checkpoint->prefetch_advised_bytes += advised_bytes;
     return 0;
+}
+
+static void *read_ahead_worker(void *opaque) {
+    ergo_checkpoint_layer_storage_t *storage = opaque;
+    ergo_checkpoint_model_t *checkpoint = storage ? storage->owner : NULL;
+    if (!storage || !checkpoint) return NULL;
+    storage->read_ahead_start_ns = monotonic_ns();
+    for (size_t i = 0; i < storage->read_ahead_count; ++i) {
+        if (!storage->read_ahead_should_read[i]) continue;
+        uint8_t *payload = storage->read_ahead_slot +
+            storage->read_ahead_slot_indices[i] * storage->read_ahead_stride;
+        ergo_ejwf_mxfp4_view_t view = {0};
+        uint64_t read_start_ns = monotonic_ns();
+        int read_status = ergo_weight_provider_read_ejwf_mxfp4_into(
+            &checkpoint->weight_provider, storage->layer_id,
+            (int)storage->read_ahead_ids[i], payload,
+            storage->read_ahead_stride, &view);
+        uint64_t read_end_ns = monotonic_ns();
+        if (read_end_ns >= read_start_ns)
+            storage->read_ahead_provider_read_span_sum_ns +=
+                read_end_ns - read_start_ns;
+        if (read_status != 0 ||
+            view.header.layer != (uint32_t)storage->layer_id ||
+            view.header.expert_id != storage->read_ahead_ids[i] ||
+            view.packed_bytes != storage->read_ahead_stride) continue;
+        storage->read_ahead_views[i] = view;
+        storage->read_ahead_valid[i] = 1;
+        storage->read_ahead_bytes += view.packed_bytes;
+    }
+    storage->read_ahead_end_ns = monotonic_ns();
+    return NULL;
+}
+
+static int prepare_read_ahead(void *opaque, int layer_id,
+                              const uint32_t *expert_ids, size_t count,
+                              size_t *payload_stride) {
+    ergo_checkpoint_layer_storage_t *storage = opaque;
+    ergo_checkpoint_model_t *checkpoint = storage ? storage->owner : NULL;
+    const ergo_compute_backend_t *backend = checkpoint
+        ? checkpoint->compute_backend : NULL;
+    if (!checkpoint || !expert_ids || !payload_stride || count == 0 ||
+        count > ERGO_EJWF_MXFP4_STAGE_BATCH_MAX ||
+        layer_id != storage->layer_id ||
+        checkpoint->expert_source != ERGO_WEIGHT_SOURCE_EJWF_MXFP4 ||
+        !backend || !backend->ejwf_mxfp4_factor_cache_ready ||
+        !backend->ejwf_mxfp4_factor_cache_stage_buffer ||
+        !backend->ejwf_mxfp4_factor_cache_stage_batch ||
+        storage->read_ahead_active) return 0;
+    memset(storage->read_ahead_should_read, 0,
+           sizeof(storage->read_ahead_should_read));
+    memset(storage->read_ahead_views, 0, sizeof(storage->read_ahead_views));
+    memset(storage->read_ahead_valid, 0, sizeof(storage->read_ahead_valid));
+    storage->read_ahead_bytes = 0;
+    storage->read_ahead_provider_read_span_sum_ns = 0;
+    storage->read_ahead_count = count;
+    storage->read_ahead_read_count = 0;
+    size_t stride = 0;
+    int has_misses = 0;
+    for (size_t i = 0; i < count; ++i) {
+        ergo_ejwf_mxfp4_header_t header;
+        if (expert_ids[i] >= ERGO_EXPERTS ||
+            ergo_weight_provider_get_ejwf_mxfp4_header(
+                &checkpoint->weight_provider, layer_id,
+                (int)expert_ids[i], &header) != 0 ||
+            header.payload_bytes == 0 || header.payload_bytes > SIZE_MAX ||
+            (stride && stride != (size_t)header.payload_bytes)) return 0;
+        int ready = backend->ejwf_mxfp4_factor_cache_ready(
+            backend->user, &header);
+        if (ready < 0) return 0;
+        storage->read_ahead_ids[i] = expert_ids[i];
+        storage->read_ahead_should_read[i] = (uint8_t)(ready == 0);
+        if (ready == 0)
+            storage->read_ahead_slot_indices[i] =
+                storage->read_ahead_read_count++;
+        has_misses |= ready == 0;
+        stride = (size_t)header.payload_bytes;
+    }
+    if (!has_misses) return 0;
+    *payload_stride = stride;
+    storage->read_ahead_stride = stride;
+    return 1;
+}
+
+static int start_read_ahead(void *opaque, int layer_id,
+                            const uint32_t *expert_ids, size_t count,
+                            uint8_t *payload_slot, size_t payload_stride) {
+    ergo_checkpoint_layer_storage_t *storage = opaque;
+    if (!storage || !expert_ids || !payload_slot || count == 0 ||
+        count != storage->read_ahead_count ||
+        payload_stride != storage->read_ahead_stride ||
+        layer_id != storage->layer_id || storage->read_ahead_active) return -1;
+    for (size_t i = 0; i < count; ++i)
+        if (expert_ids[i] != storage->read_ahead_ids[i]) return -1;
+    storage->read_ahead_slot = payload_slot;
+    storage->read_ahead_bytes = 0;
+    storage->read_ahead_start_ns = 0;
+    storage->read_ahead_end_ns = 0;
+    if (pthread_create(&storage->read_ahead_thread, NULL,
+                       read_ahead_worker, storage) != 0) {
+        storage->read_ahead_slot = NULL;
+        return -1;
+    }
+    storage->read_ahead_active = 1;
+    return 0;
+}
+
+static int join_read_ahead(void *opaque, int layer_id,
+                           ergo_ejwf_mxfp4_view_t *views, uint8_t *valid,
+                           size_t count, uint64_t *worker_start_ns,
+                           uint64_t *worker_end_ns, uint64_t *bytes_read) {
+    ergo_checkpoint_layer_storage_t *storage = opaque;
+    if (!storage || !views || !valid || !worker_start_ns ||
+        !worker_end_ns || !bytes_read || !storage->read_ahead_active ||
+        layer_id != storage->layer_id || count != storage->read_ahead_count)
+        return -1;
+    if (pthread_join(storage->read_ahead_thread, NULL) != 0) return -1;
+    storage->read_ahead_active = 0;
+    memcpy(views, storage->read_ahead_views, count * sizeof(*views));
+    memcpy(valid, storage->read_ahead_valid, count * sizeof(*valid));
+    *worker_start_ns = storage->read_ahead_start_ns;
+    *worker_end_ns = storage->read_ahead_end_ns;
+    *bytes_read = storage->read_ahead_bytes;
+    return 0;
+}
+
+static void drain_read_ahead(void *opaque, int layer_id) {
+    ergo_checkpoint_layer_storage_t *storage = opaque;
+    if (!storage || layer_id != storage->layer_id) return;
+    if (storage->read_ahead_active) {
+        (void)pthread_join(storage->read_ahead_thread, NULL);
+        storage->read_ahead_active = 0;
+    }
+    storage->read_ahead_slot = NULL;
+    storage->read_ahead_count = 0;
+    storage->read_ahead_read_count = 0;
+}
+
+static void record_read_ahead(void *opaque, int layer_id, uint64_t worker_ns,
+                              uint64_t overlap_ns, uint64_t bytes_read,
+                              size_t successful_reads) {
+    ergo_checkpoint_layer_storage_t *storage = opaque;
+    ergo_checkpoint_model_t *checkpoint = storage ? storage->owner : NULL;
+    if (!checkpoint || layer_id != storage->layer_id) return;
+    checkpoint->provider_read_ahead_batches++;
+    checkpoint->provider_read_ahead_worker_wall_ns += worker_ns;
+    checkpoint->provider_read_ahead_forward_group_overlap_ns += overlap_ns;
+    checkpoint->provider_read_ahead_bytes_read += bytes_read;
+    checkpoint->provider_read_ahead_successful_reads += successful_reads;
+    checkpoint->provider_read_ahead_provider_read_span_sum_ns +=
+        storage->read_ahead_provider_read_span_sum_ns;
+    checkpoint->source_bytes_read += bytes_read;
+    checkpoint->ejwf_mxfp4_payload_reads += successful_reads;
+    checkpoint->layer_mxfp4_payload_reads[layer_id] += successful_reads;
+    size_t attempted_reads = 0;
+    for (size_t i = 0; i < storage->read_ahead_count; ++i)
+        attempted_reads += storage->read_ahead_should_read[i] != 0;
+    if (successful_reads < attempted_reads)
+        checkpoint->provider_read_ahead_failed_reads +=
+            attempted_reads - successful_reads;
 }
 
 static int stage_expert(void *opaque, int layer_id, uint32_t expert_id) {
@@ -894,7 +1082,8 @@ static int stage_expert(void *opaque, int layer_id, uint32_t expert_id) {
 
 static int stage_experts(void *opaque, int layer_id,
                          const uint32_t *expert_ids, size_t count,
-                         uint8_t *staged) {
+                         const ergo_ejwf_mxfp4_view_t *prefetched_views,
+                         const uint8_t *prefetched_valid, uint8_t *staged) {
     ergo_checkpoint_layer_storage_t *storage = opaque;
     ergo_checkpoint_model_t *checkpoint = storage ? storage->owner : NULL;
     const ergo_compute_backend_t *backend = checkpoint
@@ -1028,13 +1217,54 @@ static int stage_experts(void *opaque, int layer_id,
             backend->user, mapped_payload_bytes, &mapped_payloads) == 0 &&
         mapped_payloads;
 
+    int prefetched_batch_matches = prefetched_views && prefetched_valid &&
+        use_mapped_host && mapped_payloads == storage->read_ahead_slot &&
+        reference_packed_bytes == storage->read_ahead_stride &&
+        count == storage->read_ahead_count &&
+        miss_count == storage->read_ahead_read_count;
+    uint8_t actual_miss[ERGO_EJWF_MXFP4_STAGE_BATCH_MAX] = {0};
+    for (size_t i = 0; i < miss_count; ++i)
+        actual_miss[miss_source_index[i]] = 1;
+    if (prefetched_batch_matches) {
+        size_t compact_index = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (actual_miss[i] != storage->read_ahead_should_read[i]) {
+                prefetched_batch_matches = 0;
+                break;
+            }
+            if (!actual_miss[i]) continue;
+            const ergo_ejwf_mxfp4_view_t *view = &prefetched_views[i];
+            const ergo_ejwf_mxfp4_header_t *expected =
+                &miss_headers[compact_index];
+            if (!prefetched_valid[i] ||
+                storage->read_ahead_slot_indices[i] != compact_index ||
+                view->packed_data != mapped_payloads +
+                    compact_index * reference_packed_bytes ||
+                view->packed_bytes != reference_packed_bytes ||
+                view->header.layer != (uint32_t)layer_id ||
+                view->header.expert_id != expected->expert_id ||
+                view->header.hidden != expected->hidden ||
+                view->header.intermediate != expected->intermediate ||
+                view->header.rank != expected->rank ||
+                view->header.payload_bytes != expected->payload_bytes) {
+                prefetched_batch_matches = 0;
+                break;
+            }
+            compact_index++;
+        }
+        if (compact_index != miss_count) prefetched_batch_matches = 0;
+    }
+
     size_t loaded_count = 0;
     for (size_t i = 0; i < miss_count; ++i) {
         ergo_ejwf_mxfp4_view_t view = {0};
         uint8_t *data = NULL;
+        int source_index = (int)miss_source_index[i];
         uint64_t read_start_ns = monotonic_ns();
-        int read_status;
-        if (use_mapped_host) {
+        int read_status = 0;
+        if (prefetched_batch_matches) {
+            view = prefetched_views[source_index];
+        } else if (use_mapped_host) {
             uint8_t *slot = mapped_payloads +
                 loaded_count * reference_packed_bytes;
             read_status = ergo_weight_provider_read_ejwf_mxfp4_into(
@@ -1047,7 +1277,7 @@ static int stage_experts(void *opaque, int layer_id,
                 (int)miss_headers[i].expert_id, &view, &data);
         }
         uint64_t read_end_ns = monotonic_ns();
-        if (read_end_ns >= read_start_ns)
+        if (!prefetched_batch_matches && read_end_ns >= read_start_ns)
             checkpoint->prefetch_stage_provider_read_ns +=
                 read_end_ns - read_start_ns;
         if (read_status != 0) {
@@ -1056,9 +1286,11 @@ static int stage_experts(void *opaque, int layer_id,
             checkpoint->prefetch_stage_fail_source_read++;
             continue;
         }
-        checkpoint->source_bytes_read += (uint64_t)view.packed_bytes;
-        checkpoint->ejwf_mxfp4_payload_reads++;
-        checkpoint->layer_mxfp4_payload_reads[layer_id]++;
+        if (!prefetched_batch_matches) {
+            checkpoint->source_bytes_read += (uint64_t)view.packed_bytes;
+            checkpoint->ejwf_mxfp4_payload_reads++;
+            checkpoint->layer_mxfp4_payload_reads[layer_id]++;
+        }
         views[loaded_count] = view;
         owned_payloads[loaded_count] = data;
         staged_factor_bytes[loaded_count] = miss_factor_bytes[i];
@@ -1203,6 +1435,10 @@ static int load_layer(void *opaque, int layer_id, ergo_model_cpu_layer_t *layer)
     if (!storage) return -1;
     storage->owner = checkpoint;
     storage->layer_id = layer_id;
+    if (checkpoint->expert_source == ERGO_WEIGHT_SOURCE_EJWF_MXFP4 &&
+        layer_id > 0 &&
+        ergo_weight_provider_prepare_ejwf_mxfp4_layer(
+            &checkpoint->weight_provider, layer_id) != 0) goto fail;
 
     char key[160];
     const int64_t qkv_shape[2] = {10240, ERGO_HIDDEN};
@@ -1332,6 +1568,11 @@ static int load_layer(void *opaque, int layer_id, ergo_model_cpu_layer_t *layer)
             .prefetch_expert = prefetch_expert,
             .stage_expert = stage_expert,
             .stage_experts = stage_experts,
+            .prepare_read_ahead = prepare_read_ahead,
+            .start_read_ahead = start_read_ahead,
+            .join_read_ahead = join_read_ahead,
+            .drain_read_ahead = drain_read_ahead,
+            .record_read_ahead = record_read_ahead,
             .release_staged_expert = release_staged_expert,
             .record_stage_batch = record_stage_batch,
             .record_route_selections = record_route_selections,

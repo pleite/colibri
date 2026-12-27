@@ -81,6 +81,10 @@ int ergo_weight_provider_read_ejwf_mxfp4_into(
     ergo_weight_provider_t *provider, int layer, int expert_id,
     uint8_t *out_packed_data, size_t packed_capacity,
     ergo_ejwf_mxfp4_view_t *out_view);
+/* Open and shape-check the layer file on the owner thread before any worker
+ * starts raw reads from its immutable Safetensors metadata. */
+int ergo_weight_provider_prepare_ejwf_mxfp4_layer(
+    ergo_weight_provider_t *provider, int layer);
 int ergo_weight_provider_read_ejwf_mxfp4(
     ergo_weight_provider_t *provider, int layer, int expert_id,
     ergo_ejwf_mxfp4_view_t *out_view, uint8_t **out_packed_data);

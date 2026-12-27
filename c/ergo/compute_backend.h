@@ -174,6 +174,10 @@ typedef struct {
         void *user, const ergo_ejwf_mxfp4_header_t *header);
     int (*ejwf_mxfp4_factor_cache_unpin)(
         void *user, const ergo_ejwf_mxfp4_header_t *header);
+    /* Side-effect-free ready check. Unlike pin, this must not touch LRU/LFU
+     * state, access sequences, or cache metrics. */
+    int (*ejwf_mxfp4_factor_cache_ready)(
+        void *user, const ergo_ejwf_mxfp4_header_t *header);
     /* Decode a packed expert into the bounded cache and keep it pinned until
      * the caller releases it with ejwf_mxfp4_factor_cache_unpin. */
     int (*ejwf_mxfp4_factor_cache_stage)(

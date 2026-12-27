@@ -110,6 +110,15 @@ typedef struct {
     uint64_t prefetch_stage_max_retained_experts;
     uint64_t prefetch_stage_max_selected_factor_bytes;
     uint64_t prefetch_stage_max_retained_factor_bytes;
+    /* Worker wall and forward-group overlap are elapsed intervals; provider
+     * read span sum is the sum of individual raw-read call durations. */
+    uint64_t provider_read_ahead_batches;
+    uint64_t provider_read_ahead_bytes_read;
+    uint64_t provider_read_ahead_worker_wall_ns;
+    uint64_t provider_read_ahead_forward_group_overlap_ns;
+    uint64_t provider_read_ahead_provider_read_span_sum_ns;
+    uint64_t provider_read_ahead_successful_reads;
+    uint64_t provider_read_ahead_failed_reads;
     uint64_t layer_prefetch_advice_calls[64];
     uint64_t layer_prefetch_stage_attempts[64];
     uint64_t layer_prefetch_stage_calls[64];

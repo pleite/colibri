@@ -32,6 +32,8 @@ typedef struct {
     uint64_t routed_mix_post_norm_ns;
     uint64_t cleanup_ns;
     uint64_t total_ns;
+    uint64_t provider_read_ahead_ns;
+    uint64_t provider_read_ahead_forward_group_overlap_ns;
 } ergo_moe_timing_t;
 
 typedef struct {
@@ -62,7 +64,26 @@ typedef struct {
     /* Optional bounded batch variant; staged[i]=1 only for pinned successes.
      * A nonzero return must retain no pins for this batch. */
     int (*stage_experts)(void *user, int layer_id, const uint32_t *expert_ids,
-                         size_t count, uint8_t *staged);
+                         size_t count,
+                         const ergo_ejwf_mxfp4_view_t *prefetched_views,
+                         const uint8_t *prefetched_valid, uint8_t *staged);
+    /* Optional read-only-provider lookahead. prepare/start/join/drain and
+     * metrics callbacks are called by the owner; the worker only performs
+     * raw reads into the owner-reserved mapped staging slot. */
+    int (*prepare_read_ahead)(void *user, int layer_id,
+                              const uint32_t *expert_ids, size_t count,
+                              size_t *payload_stride);
+    int (*start_read_ahead)(void *user, int layer_id,
+                            const uint32_t *expert_ids, size_t count,
+                            uint8_t *payload_slot, size_t payload_stride);
+    int (*join_read_ahead)(void *user, int layer_id,
+                           ergo_ejwf_mxfp4_view_t *views, uint8_t *valid,
+                           size_t count, uint64_t *worker_start_ns,
+                           uint64_t *worker_end_ns, uint64_t *bytes_read);
+    void (*drain_read_ahead)(void *user, int layer_id);
+    void (*record_read_ahead)(void *user, int layer_id, uint64_t worker_ns,
+                              uint64_t overlap_ns, uint64_t bytes_read,
+                              size_t successful_reads);
     void (*release_staged_expert)(void *user, int layer_id,
                                   uint32_t expert_id);
     void (*record_stage_batch)(void *user, int layer_id,

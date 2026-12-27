@@ -42,7 +42,7 @@ ifneq (,$(filter ppc64le ppc64,$(UNAME_M)))
 CC      = gcc
 ARCH   ?= native
 CFLAGS  = -O3 -mcpu=$(ARCH) -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Wno-unused-function
-LDFLAGS = -lm -fopenmp -ldl
+LDFLAGS = -lm -fopenmp -ldl -pthread
 EXE     =
 else
 # --- Linux x86-64 (percorso originale, invariato) ---
@@ -52,7 +52,7 @@ CC      = gcc
 # ARCH=x86-64 -> massima compatibilita' (niente AVX2: usa il path scalare di fallback).
 ARCH   ?= native
 CFLAGS  = -O3 -march=$(ARCH) -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Wno-unused-function
-LDFLAGS = -lm -fopenmp -ldl
+LDFLAGS = -lm -fopenmp -ldl -pthread
 EXE     =
 endif
 endif

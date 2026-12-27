@@ -2,9 +2,11 @@
 #define ERGO_MOE_RESIDENT_MXFP4_FIXTURE_H
 
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "../ergo/moe_cpu.h"
 
 #ifdef ERGO_TEST_ROCM
@@ -38,6 +40,31 @@ typedef struct {
     size_t stage_calls;
     size_t stage_sizes[RM_EXPERTS];
     size_t stage_count;
+    pthread_t read_thread;
+    int read_active;
+    int fail_read_create;
+    int inject_read_failure;
+    uint32_t fail_read_expert;
+    uint32_t cache_ready_mask;
+    uint8_t *read_slot;
+    size_t read_stride;
+    size_t read_count;
+    uint32_t read_ids[RM_GROUP_MAX];
+    uint8_t read_should_read[RM_GROUP_MAX];
+    size_t read_slot_indices[RM_GROUP_MAX];
+    size_t read_read_count;
+    ergo_ejwf_mxfp4_view_t read_views[RM_GROUP_MAX];
+    uint8_t read_valid[RM_GROUP_MAX];
+    size_t read_start_calls;
+    size_t read_join_calls;
+    size_t read_record_calls;
+    size_t read_max_active;
+    size_t read_consumed;
+    size_t read_sync_fallbacks;
+    uint64_t read_start_ns;
+    uint64_t read_end_ns;
+    uint64_t read_bytes;
+    size_t *backend_group_calls;
 } resident_mxfp4_provider_t;
 
 typedef struct {
@@ -56,6 +83,13 @@ typedef struct {
     size_t finish_calls;
     size_t abort_calls;
     size_t legacy_forward_calls;
+    int fail_group_once;
+    size_t ahead_started_before_first_group;
+    size_t *ahead_started_counter;
+    uint32_t *provider_cache_ready_mask;
+    int evict_after_current_group;
+    uint8_t *host_stage;
+    size_t host_stage_capacity;
 } resident_mxfp4_mock_backend_t;
 
 static uint16_t resident_to_bf16(float value) {
@@ -154,10 +188,42 @@ static void resident_release_expert(void *opaque,
 
 static int resident_stage_experts(void *opaque, int layer_id,
                                   const uint32_t *expert_ids, size_t count,
+                                  const ergo_ejwf_mxfp4_view_t *prefetched_views,
+                                  const uint8_t *prefetched_valid,
                                   uint8_t *staged) {
     resident_mxfp4_provider_t *p = opaque;
     if (!p || layer_id != 1 || !expert_ids || !staged || count == 0 ||
         count > RM_GROUP_MAX || p->stage_calls >= RM_EXPERTS) return -1;
+    if (p->stage_calls > 0) {
+        if (p->backend_group_calls && *p->backend_group_calls == 0) return -1;
+        size_t actual_misses = 0;
+        for (size_t i = 0; i < count; ++i)
+            actual_misses += (p->cache_ready_mask & (UINT32_C(1) << expert_ids[i])) == 0;
+        int prefetched_matches = prefetched_views && prefetched_valid &&
+            p->read_join_calls > 0 && actual_misses == p->read_read_count;
+        size_t compact_index = 0;
+        for (size_t i = 0; prefetched_matches && i < count; ++i) {
+            int miss = (p->cache_ready_mask &
+                        (UINT32_C(1) << expert_ids[i])) == 0;
+            if (!miss) continue;
+            const ergo_ejwf_mxfp4_view_t *view = &prefetched_views[i];
+            if (!prefetched_valid[i] ||
+                p->read_ids[i] != expert_ids[i] ||
+                !p->read_should_read[i] ||
+                p->read_slot_indices[i] != compact_index ||
+                view->header.expert_id != expert_ids[i] ||
+                view->packed_data != p->read_slot +
+                    compact_index * p->read_stride ||
+                view->packed_bytes != p->read_stride) {
+                prefetched_matches = 0;
+                break;
+            }
+            compact_index++;
+        }
+        if (compact_index != actual_misses) prefetched_matches = 0;
+        if (prefetched_matches) p->read_consumed += actual_misses;
+        else p->read_sync_fallbacks += actual_misses;
+    }
     p->stage_sizes[p->stage_calls++] = count;
     for (size_t i = 0; i < count; ++i) {
         if (expert_ids[i] >= RM_EXPERTS) return -1;
@@ -172,6 +238,148 @@ static void resident_release_staged(void *opaque, int layer_id,
     resident_mxfp4_provider_t *p = opaque;
     assert(p && layer_id == 1 && expert_id < RM_EXPERTS);
     p->stage_releases[expert_id]++;
+}
+
+static uint64_t resident_clock_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) +
+           (uint64_t)ts.tv_nsec;
+}
+
+static void *resident_read_worker(void *opaque) {
+    resident_mxfp4_provider_t *p = opaque;
+    p->read_start_ns = resident_clock_ns();
+    for (size_t i = 0; i < p->read_count; ++i) {
+        uint32_t expert_id = p->read_ids[i];
+        if (!p->read_should_read[i]) continue;
+        if (p->inject_read_failure && expert_id == p->fail_read_expert)
+            continue;
+        ergo_moe_expert_weights_t *expert = &p->experts[expert_id];
+        size_t slot_index = p->read_slot_indices[i];
+        memcpy(p->read_slot + slot_index * p->read_stride, p->payloads[expert_id],
+               p->read_stride);
+        p->read_views[i] = expert->ejwf_mxfp4;
+        p->read_views[i].packed_data = p->read_slot + slot_index * p->read_stride;
+        p->read_valid[i] = ergo_ejwf_mxfp4_validate_view_structure(
+            &p->read_views[i]) == 0;
+        if (p->read_valid[i]) p->read_bytes += p->read_stride;
+    }
+    p->read_end_ns = resident_clock_ns();
+    return NULL;
+}
+
+static int resident_read_ahead_prepare(void *opaque, int layer_id,
+                                       const uint32_t *ids, size_t count,
+                                       size_t *stride) {
+    resident_mxfp4_provider_t *p = opaque;
+    if (!p || layer_id != 1 || !ids || !stride || count == 0 ||
+        count > RM_GROUP_MAX || ids[0] >= RM_EXPERTS || p->read_active)
+        return 0;
+    size_t bytes = p->experts[ids[0]].ejwf_mxfp4.packed_bytes;
+    size_t read_count = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (ids[i] >= RM_EXPERTS || !p->payloads[ids[i]] ||
+            p->experts[ids[i]].ejwf_mxfp4.packed_bytes != bytes) return 0;
+        p->read_ids[i] = ids[i];
+        p->read_should_read[i] =
+            (uint8_t)((p->cache_ready_mask & (UINT32_C(1) << ids[i])) == 0);
+        if (p->read_should_read[i])
+            p->read_slot_indices[i] = read_count++;
+    }
+    p->read_count = count;
+    p->read_read_count = read_count;
+    p->read_stride = bytes;
+    *stride = bytes;
+    return read_count != 0;
+}
+
+static int resident_read_ahead_start(void *opaque, int layer_id,
+                                     const uint32_t *ids, size_t count,
+                                     uint8_t *slot, size_t stride) {
+    resident_mxfp4_provider_t *p = opaque;
+    if (!p || layer_id != 1 || !ids || !slot || p->read_active ||
+        count != p->read_count || stride != p->read_stride) return -1;
+    if (p->fail_read_create) {
+        p->fail_read_create = 0;
+        return -1;
+    }
+    for (size_t i = 0; i < count; ++i)
+        if (ids[i] != p->read_ids[i]) return -1;
+    memset(p->read_views, 0, sizeof(p->read_views));
+    memset(p->read_valid, 0, sizeof(p->read_valid));
+    p->read_bytes = 0;
+    p->read_slot = slot;
+    p->read_start_calls++;
+    p->read_active = 1;
+    if (p->read_max_active < 1) p->read_max_active = 1;
+    if (pthread_create(&p->read_thread, NULL, resident_read_worker, p) != 0) {
+        p->read_active = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static int resident_read_ahead_join(void *opaque, int layer_id,
+                                    ergo_ejwf_mxfp4_view_t *views,
+                                    uint8_t *valid, size_t count,
+                                    uint64_t *start_ns, uint64_t *end_ns,
+                                    uint64_t *bytes_read) {
+    resident_mxfp4_provider_t *p = opaque;
+    if (!p || layer_id != 1 || !views || !valid || !start_ns || !end_ns ||
+        !bytes_read || !p->read_active || count != p->read_count) return -1;
+    if (pthread_join(p->read_thread, NULL) != 0) return -1;
+    memcpy(views, p->read_views, count * sizeof(*views));
+    memcpy(valid, p->read_valid, count * sizeof(*valid));
+    *start_ns = p->read_start_ns;
+    *end_ns = p->read_end_ns;
+    *bytes_read = p->read_bytes;
+    p->read_active = 0;
+    p->read_join_calls++;
+    return 0;
+}
+
+static void resident_read_ahead_drain(void *opaque, int layer_id) {
+    resident_mxfp4_provider_t *p = opaque;
+    if (!p || layer_id != 1 || !p->read_active) return;
+    (void)pthread_join(p->read_thread, NULL);
+    p->read_active = 0;
+}
+
+static void resident_record_read_ahead(void *opaque, int layer_id,
+                                       uint64_t worker_ns, uint64_t overlap_ns,
+                                       uint64_t bytes_read,
+                                       size_t successful_reads) {
+    resident_mxfp4_provider_t *p = opaque;
+    (void)worker_ns;
+    (void)overlap_ns;
+    (void)bytes_read;
+    (void)successful_reads;
+    assert(p && layer_id == 1 && !p->read_active);
+    p->read_record_calls++;
+}
+
+static int resident_cache_ready(void *opaque,
+                                const ergo_ejwf_mxfp4_header_t *header) {
+    resident_mxfp4_mock_backend_t *b = opaque;
+    if (!b || !header || header->expert_id >= RM_EXPERTS) return -1;
+    return (b->provider_cache_ready_mask &&
+            (*b->provider_cache_ready_mask &
+             (UINT32_C(1) << header->expert_id))) ? 1 : 0;
+}
+
+static int resident_stage_buffer(void *opaque, size_t payload_bytes,
+                                 uint8_t **host_payloads) {
+    resident_mxfp4_mock_backend_t *b = opaque;
+    if (!b || !host_payloads || payload_bytes == 0) return -1;
+    if (b->host_stage_capacity < payload_bytes) {
+        uint8_t *replacement = realloc(b->host_stage, payload_bytes);
+        if (!replacement) return -1;
+        b->host_stage = replacement;
+        b->host_stage_capacity = payload_bytes;
+    }
+    *host_payloads = b->host_stage;
+    return 0;
 }
 
 static int resident_factor_reference(const ergo_ejwf_mxfp4_view_t *view,
@@ -265,6 +473,12 @@ static int resident_moe_forward_group(
     if (!b || !b->active || !group || count == 0 || count > RM_GROUP_MAX)
         return -1;
     b->group_calls++;
+    if (b->group_calls == 1 && b->ahead_started_counter)
+        b->ahead_started_before_first_group = *b->ahead_started_counter;
+    if (b->group_calls == 1 && b->fail_group_once) {
+        b->fail_group_once = 0;
+        return -1;
+    }
     b->group_experts += count;
     if (count > b->max_group_size) b->max_group_size = count;
     for (size_t i = 0; i < count; ++i) {
@@ -298,6 +512,9 @@ static int resident_moe_forward_group(
             }
         }
     }
+    if (b->group_calls == 1 && b->evict_after_current_group &&
+        b->provider_cache_ready_mask)
+        *b->provider_cache_ready_mask = 0;
     return 0;
 }
 
@@ -344,6 +561,33 @@ static void resident_reset_provider_counts(resident_mxfp4_provider_t *p) {
     memset(p->stage_sizes, 0, sizeof(p->stage_sizes));
     p->stage_calls = 0;
     p->stage_count = 0;
+    assert(!p->read_active);
+    p->fail_read_create = 0;
+    p->inject_read_failure = 0;
+    p->read_count = 0;
+    p->read_read_count = 0;
+    p->cache_ready_mask = 0;
+    p->read_start_calls = 0;
+    p->read_join_calls = 0;
+    p->read_record_calls = 0;
+    p->read_max_active = 0;
+    p->read_consumed = 0;
+    p->read_sync_fallbacks = 0;
+    p->read_bytes = 0;
+}
+
+static void resident_reset_mock_backend(
+    resident_mxfp4_mock_backend_t *backend,
+    resident_mxfp4_provider_t *provider) {
+    uint8_t *host_stage = backend->host_stage;
+    size_t host_stage_capacity = backend->host_stage_capacity;
+    *backend = (resident_mxfp4_mock_backend_t){
+        .ahead_started_counter = &provider->read_start_calls,
+        .provider_cache_ready_mask = &provider->cache_ready_mask,
+        .host_stage = host_stage,
+        .host_stage_capacity = host_stage_capacity,
+    };
+    provider->backend_group_calls = &backend->group_calls;
 }
 
 static void resident_mxfp4_cpu_test(void) {
@@ -496,6 +740,114 @@ static void resident_mxfp4_cpu_test(void) {
     assert(memcmp(oracle_experts, resident_experts, sizeof(oracle_experts)) == 0);
     assert(memcmp(oracle_routed, resident_routed, sizeof(oracle_routed)) == 0);
     assert(memcmp(oracle_output, resident_output, sizeof(oracle_output)) == 0);
+
+    ergo_moe_layer_weights_t read_ahead_layer = layer;
+    read_ahead_layer.prepare_read_ahead = resident_read_ahead_prepare;
+    read_ahead_layer.start_read_ahead = resident_read_ahead_start;
+    read_ahead_layer.join_read_ahead = resident_read_ahead_join;
+    read_ahead_layer.drain_read_ahead = resident_read_ahead_drain;
+    read_ahead_layer.record_read_ahead = resident_record_read_ahead;
+    ergo_compute_backend_t read_ahead_api = resident_api;
+    read_ahead_api.ejwf_mxfp4_factor_cache_ready = resident_cache_ready;
+    read_ahead_api.ejwf_mxfp4_factor_cache_stage_buffer =
+        resident_stage_buffer;
+
+    resident_reset_provider_counts(&provider);
+    resident_reset_mock_backend(&resident_backend, &provider);
+    read_ahead_api.user = &resident_backend;
+    assert(ergo_moe_forward_forced_routes_with_backend(&shape,
+            &read_ahead_layer, residual, RM_ROWS, route_ids, RM_ROUTES,
+            route_weights, RM_ROUTES, resident_load_expert,
+            resident_release_expert, &provider, resident_output,
+            RM_ROWS * RM_HIDDEN, &resident_trace, &read_ahead_api) == 0);
+    assert(memcmp(oracle_experts, resident_experts, sizeof(oracle_experts)) == 0);
+    assert(memcmp(oracle_routed, resident_routed, sizeof(oracle_routed)) == 0);
+    assert(memcmp(oracle_output, resident_output, sizeof(oracle_output)) == 0);
+    assert(provider.read_start_calls == 1 && provider.read_join_calls == 1 &&
+           provider.read_record_calls == 1 && !provider.read_active &&
+           provider.read_max_active == 1 && provider.read_consumed == 6 &&
+           provider.read_sync_fallbacks == 0);
+    assert(resident_backend.ahead_started_before_first_group == 1 &&
+           provider.stage_calls == 2 && resident_backend.group_calls == 2);
+    assert(resident_trace.timing.provider_read_ahead_ns > 0);
+
+    /* A stable cache hit amid misses keeps the remaining payloads compact and
+     * directly consumable from the same mapped slot. */
+    resident_reset_provider_counts(&provider);
+    resident_reset_mock_backend(&resident_backend, &provider);
+    provider.cache_ready_mask = UINT32_C(1) << 9;
+    read_ahead_api.user = &resident_backend;
+    assert(ergo_moe_forward_forced_routes_with_backend(&shape,
+            &read_ahead_layer, residual, RM_ROWS, route_ids, RM_ROUTES,
+            route_weights, RM_ROUTES, resident_load_expert,
+            resident_release_expert, &provider, resident_output,
+            RM_ROWS * RM_HIDDEN, &resident_trace, &read_ahead_api) == 0);
+    assert(memcmp(oracle_output, resident_output, sizeof(oracle_output)) == 0);
+    assert(provider.read_read_count == 5 && provider.read_join_calls == 1 &&
+           provider.read_consumed == 5 && provider.read_sync_fallbacks == 0 &&
+           !provider.read_active);
+
+    /* If that hit is evicted while the current group runs, refill every next
+     * miss contiguously instead of consuming a stale sparse mapped layout. */
+    resident_reset_provider_counts(&provider);
+    resident_reset_mock_backend(&resident_backend, &provider);
+    provider.cache_ready_mask = UINT32_C(1) << 9;
+    resident_backend.evict_after_current_group = 1;
+    read_ahead_api.user = &resident_backend;
+    assert(ergo_moe_forward_forced_routes_with_backend(&shape,
+            &read_ahead_layer, residual, RM_ROWS, route_ids, RM_ROUTES,
+            route_weights, RM_ROUTES, resident_load_expert,
+            resident_release_expert, &provider, resident_output,
+            RM_ROWS * RM_HIDDEN, &resident_trace, &read_ahead_api) == 0);
+    assert(memcmp(oracle_output, resident_output, sizeof(oracle_output)) == 0);
+    assert(provider.read_read_count == 5 && provider.read_join_calls == 1 &&
+           provider.read_consumed == 0 && provider.read_sync_fallbacks == 6 &&
+           !provider.read_active);
+
+    /* A partial worker read is drained, and the owner reads only missing
+     * entries synchronously before staging the next group. */
+    resident_reset_provider_counts(&provider);
+    resident_reset_mock_backend(&resident_backend, &provider);
+    provider.inject_read_failure = 1;
+    provider.fail_read_expert = 10;
+    read_ahead_api.user = &resident_backend;
+    assert(ergo_moe_forward_forced_routes_with_backend(&shape,
+            &read_ahead_layer, residual, RM_ROWS, route_ids, RM_ROUTES,
+            route_weights, RM_ROUTES, resident_load_expert,
+            resident_release_expert, &provider, resident_output,
+            RM_ROWS * RM_HIDDEN, &resident_trace, &read_ahead_api) == 0);
+    assert(memcmp(oracle_output, resident_output, sizeof(oracle_output)) == 0);
+    assert(provider.read_join_calls == 1 && provider.read_consumed == 0 &&
+           provider.read_sync_fallbacks == 6 && !provider.read_active);
+
+    /* Worker creation failure falls back to a fully synchronous next group. */
+    resident_reset_provider_counts(&provider);
+    resident_reset_mock_backend(&resident_backend, &provider);
+    provider.fail_read_create = 1;
+    read_ahead_api.user = &resident_backend;
+    assert(ergo_moe_forward_forced_routes_with_backend(&shape,
+            &read_ahead_layer, residual, RM_ROWS, route_ids, RM_ROUTES,
+            route_weights, RM_ROUTES, resident_load_expert,
+            resident_release_expert, &provider, resident_output,
+            RM_ROWS * RM_HIDDEN, &resident_trace, &read_ahead_api) == 0);
+    assert(memcmp(oracle_output, resident_output, sizeof(oracle_output)) == 0);
+    assert(provider.read_start_calls == 0 && provider.read_join_calls == 0 &&
+           provider.read_sync_fallbacks == 6 && !provider.read_active &&
+           resident_backend.ahead_started_before_first_group == 0);
+
+    /* A current-group forward error still joins the pending worker before
+     * transaction abort and layer cleanup. */
+    resident_reset_provider_counts(&provider);
+    resident_reset_mock_backend(&resident_backend, &provider);
+    resident_backend.fail_group_once = 1;
+    read_ahead_api.user = &resident_backend;
+    assert(ergo_moe_forward_forced_routes_with_backend(&shape,
+            &read_ahead_layer, residual, RM_ROWS, route_ids, RM_ROUTES,
+            route_weights, RM_ROUTES, resident_load_expert,
+            resident_release_expert, &provider, resident_output,
+            RM_ROWS * RM_HIDDEN, &resident_trace, &read_ahead_api) != 0);
+    assert(provider.read_join_calls == 1 && provider.read_record_calls == 1 &&
+           !provider.read_active && resident_backend.abort_calls == 1);
 
 #ifdef ERGO_TEST_ROCM
     {
@@ -665,6 +1017,7 @@ static void resident_mxfp4_cpu_test(void) {
         ergo_rocm_backend_destroy(fault);
     }
 #endif
+    free(resident_backend.host_stage);
     for (size_t e = 0; e < RM_EXPERTS; ++e) free(provider.payloads[e]);
     puts("EJWF-MXFP4 resident MoE route/group fixtures passed");
 }
