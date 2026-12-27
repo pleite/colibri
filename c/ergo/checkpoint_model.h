@@ -42,6 +42,7 @@ typedef struct {
     uint8_t index_sha256[32];
     uint64_t source_bytes_read;
     uint64_t bf16_weight_slice_reads;
+    uint64_t bf16_weight_slice_bytes;
     uint64_t bf16_weight_cache_skips;
     uint64_t static_weight_source_reads;
     uint64_t static_weight_cache_hits;

@@ -128,6 +128,7 @@ def main():
     header = next(row for row in records if row.get("type") == "header")
     tokens = [row for row in records if row.get("type") == "token"]
     result_record = next(row for row in records if row.get("type") == "summary")
+    runtime_metrics = next((row for row in records if row.get("type") == "runtime_metrics"), {})
     token_ids = [row["selected_id"] for row in tokens]
     output_id_hash = hashlib.sha256(
         struct.pack(f"<{len(token_ids)}I", *token_ids)).hexdigest()
@@ -152,6 +153,7 @@ def main():
         "prompt_token_ids_sha256_le_u32": prompt_hash,
         "context_limit": args.context,
         "max_new_tokens": args.max_new_tokens,
+        "prefill_chunk_rows": header.get("prefill_chunk_rows"),
         "eos_ids": eos_ids,
         "scored_eos_id": args.score_eos_id,
         "generated_tokens": len(tokens),
@@ -175,6 +177,7 @@ def main():
         "eos_logprob_after_answer": (
             [row["eos_logprob"] for row in tokens[first_answer_step + 1:]]
             if first_answer_step is not None else []),
+        "runtime_metrics": runtime_metrics,
         "trace_header": header,
         "model_package_sha256": model_hashes,
         "tokenizer_package_sha256": tokenizer_hashes,

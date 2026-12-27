@@ -60,6 +60,10 @@ ergo_weight_source_t ergo_weight_provider_resolve(
 int ergo_weight_provider_get_bf16_slice_meta(
     const ergo_weight_provider_t *provider, int layer, int expert_id,
     const char *tensor_name, st_tensor *out_meta, size_t *out_size);
+/* Best-effort page-cache hint for a selected BF16 expert slice. */
+int ergo_weight_provider_advise_bf16_slice(
+    const ergo_weight_provider_t *provider, int layer, int expert_id,
+    const char *tensor_name, size_t *advised_bytes);
 int ergo_weight_provider_get_bf16_slice(
     const ergo_weight_provider_t *provider, int layer, int expert_id,
     const char *tensor_name, void **out_buf, size_t *out_size,

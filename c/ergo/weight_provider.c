@@ -204,6 +204,24 @@ int ergo_weight_provider_get_bf16_slice_meta(
                              out_meta, out_size, &unused_offset);
 }
 
+/* Best-effort page-cache advice for one selected BF16 expert slice. */
+int ergo_weight_provider_advise_bf16_slice(
+    const ergo_weight_provider_t *provider, int layer, int expert_id,
+    const char *tensor_name, size_t *advised_bytes) {
+    if (!advised_bytes) return -1;
+    *advised_bytes = 0;
+    st_tensor meta;
+    size_t bytes = 0;
+    off_t offset = 0;
+    if (locate_bf16_slice(provider, layer, expert_id, tensor_name,
+                          &meta, &bytes, &offset) != 0 || meta.fd < 0 ||
+        bytes == 0 || bytes > (size_t)INT64_MAX) return -1;
+    if (posix_fadvise(meta.fd, offset, (off_t)bytes,
+                      POSIX_FADV_WILLNEED) == 0)
+        *advised_bytes = bytes;
+    return 0;
+}
+
 int ergo_weight_provider_get_bf16_slice(
     const ergo_weight_provider_t *provider, int layer, int expert_id,
     const char *tensor_name, void **out_buf, size_t *out_size,

@@ -19,8 +19,11 @@
 #include <unistd.h>
 
 #define LAYERS 64u
-#define CHUNK_ROWS 2u
 #define OUTPUT_CHUNK_ROWS 2u
+#ifndef ERGO_PROBE_PREFILL_CHUNK_ROWS
+#define ERGO_PROBE_PREFILL_CHUNK_ROWS 2u
+#endif
+#define CHUNK_ROWS ERGO_PROBE_PREFILL_CHUNK_ROWS
 #define PROGRESS_INTERVAL 8u
 
 typedef struct {
@@ -274,8 +277,9 @@ int main(int argc, char **argv) {
     fprintf(trace,
             "{\"type\":\"header\",\"source\":\"%s\","
             "\"context_limit\":%zu,\"prompt_tokens\":%zu,"
-            "\"max_new_tokens\":%zu,\"eos_ids\":[",
-            source_name, context_limit, prompt_count, max_new_tokens);
+            "\"max_new_tokens\":%zu,\"prefill_chunk_rows\":%u,\"eos_ids\":[",
+            source_name, context_limit, prompt_count, max_new_tokens,
+            (unsigned)CHUNK_ROWS);
     for (size_t i = 0; i < eos_count; ++i)
         fprintf(trace, "%s%u", i ? "," : "", eos_ids[i]);
     fprintf(trace,
@@ -299,6 +303,38 @@ int main(int argc, char **argv) {
             "{\"type\":\"summary\",\"generated_tokens\":%zu,"
             "\"argmax_matches\":%zu,\"finish_reason\":\"%s\"}\n",
             state.emitted, state.argmax_matches, finish_reason);
+    fprintf(trace,
+            "{\"type\":\"runtime_metrics\","
+            "\"source_bytes_read\":%llu,\"bf16_weight_slice_reads\":%llu,"
+            "\"bf16_weight_slice_bytes\":%llu,\"bf16_weight_cache_skips\":%llu,"
+            "\"static_weight_source_reads\":%llu,\"static_weight_source_bytes\":%llu,"
+            "\"static_weight_cache_hits\":%llu,\"host_layer_cache_bytes\":%zu,"
+            "\"expert_load_calls\":%llu,\"expert_load_wall_ns\":%llu,"
+            "\"expert_norm_cache_hits\":%llu,\"expert_norm_cache_misses\":%llu,"
+            "\"prefetch_advice_calls\":%llu,\"prefetch_advised_bytes\":%llu,"
+            "\"prefetch_advice_wall_ns\":%llu,\"prefetch_failures\":%llu,"
+            "\"prefetch_willneed_failures\":%llu,"
+            "\"provider_read_ahead_batches\":%llu,"
+            "\"provider_read_ahead_bytes_read\":%llu}\n",
+            (unsigned long long)checkpoint.source_bytes_read,
+            (unsigned long long)checkpoint.bf16_weight_slice_reads,
+            (unsigned long long)checkpoint.bf16_weight_slice_bytes,
+            (unsigned long long)checkpoint.bf16_weight_cache_skips,
+            (unsigned long long)checkpoint.static_weight_source_reads,
+            (unsigned long long)checkpoint.static_weight_source_bytes,
+            (unsigned long long)checkpoint.static_weight_cache_hits,
+            checkpoint.host_layer_cache_bytes,
+            (unsigned long long)checkpoint.expert_load_calls,
+            (unsigned long long)checkpoint.expert_load_wall_ns,
+            (unsigned long long)checkpoint.expert_norm_cache_hits,
+            (unsigned long long)checkpoint.expert_norm_cache_misses,
+            (unsigned long long)checkpoint.prefetch_advice_calls,
+            (unsigned long long)checkpoint.prefetch_advised_bytes,
+            (unsigned long long)checkpoint.prefetch_advice_wall_ns,
+            (unsigned long long)checkpoint.prefetch_failures,
+            (unsigned long long)checkpoint.prefetch_advice_willneed_failures,
+            (unsigned long long)checkpoint.provider_read_ahead_batches,
+            (unsigned long long)checkpoint.provider_read_ahead_bytes_read);
     if (fflush(trace) != 0 || write_status(&state, "completed", "done",
             finish_reason) != 0)
         goto cleanup;

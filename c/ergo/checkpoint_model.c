@@ -678,8 +678,10 @@ static int load_expert_impl(void *opaque, int layer_id, uint32_t expert_id,
     out->norm_scale_f32 = norm;
     out->norm_elements = ERGO_HIDDEN;
     out->norm_scale_cached = 1;
-    owner->source_bytes_read += (out->up_device_cached ? 0 : up_bytes) +
+    size_t source_slice_bytes = (out->up_device_cached ? 0 : up_bytes) +
         (out->down_device_cached ? 0 : down_bytes);
+    owner->source_bytes_read += source_slice_bytes;
+    owner->bf16_weight_slice_bytes += source_slice_bytes;
     owner->bf16_weight_cache_skips += (uint64_t)out->up_device_cached +
         (uint64_t)out->down_device_cached;
     owner->bf16_weight_slice_reads += (uint64_t)!out->up_device_cached +
@@ -771,8 +773,41 @@ static int prefetch_expert(void *opaque, int layer_id, uint32_t expert_id) {
     ergo_checkpoint_model_t *checkpoint = storage ? storage->owner : NULL;
     if (!checkpoint || layer_id != storage->layer_id || layer_id < 1 ||
         layer_id >= (int)ERGO_EJWF_MXFP4_LAYERS ||
-        expert_id >= ERGO_EXPERTS ||
-        checkpoint->expert_source != ERGO_WEIGHT_SOURCE_EJWF_MXFP4) return 0;
+        expert_id >= ERGO_EXPERTS) return 0;
+    if (checkpoint->expert_source == ERGO_WEIGHT_SOURCE_BF16) {
+        char up_key[128], down_key[128];
+        snprintf(up_key, sizeof(up_key),
+                 "layers.%d.feed_forward.up_proj", layer_id);
+        snprintf(down_key, sizeof(down_key),
+                 "layers.%d.feed_forward.down_proj", layer_id);
+        uint64_t advice_start = monotonic_ns();
+        size_t up_advised = 0, down_advised = 0;
+        int up_status = ergo_weight_provider_advise_bf16_slice(
+            &checkpoint->weight_provider, layer_id, (int)expert_id,
+            up_key, &up_advised);
+        int down_status = ergo_weight_provider_advise_bf16_slice(
+            &checkpoint->weight_provider, layer_id, (int)expert_id,
+            down_key, &down_advised);
+        uint64_t advice_end = monotonic_ns();
+        if (advice_end >= advice_start)
+            checkpoint->prefetch_advice_wall_ns += advice_end - advice_start;
+        if (up_status != 0 || down_status != 0) {
+            checkpoint->prefetch_failures++;
+            checkpoint->prefetch_advice_willneed_failures++;
+            return 0;
+        }
+        size_t advised = up_advised + down_advised;
+        if (advised == 0) {
+            checkpoint->prefetch_failures++;
+            checkpoint->prefetch_advice_willneed_failures++;
+            return 0;
+        }
+        checkpoint->prefetch_advice_calls++;
+        checkpoint->prefetch_advised_bytes += advised;
+        checkpoint->layer_prefetch_advice_calls[layer_id]++;
+        return 0;
+    }
+    if (checkpoint->expert_source != ERGO_WEIGHT_SOURCE_EJWF_MXFP4) return 0;
     ergo_ejwf_mxfp4_header_t header;
     if (ergo_weight_provider_get_ejwf_mxfp4_header(
             &checkpoint->weight_provider, layer_id, (int)expert_id,

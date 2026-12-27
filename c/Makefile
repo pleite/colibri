@@ -354,6 +354,8 @@ ergo-rocm10-build-server: $(ERGO_ROCM10_SERVER_SRCS) ergo/checkpoint_model.h erg
 	  "$(ERGO_ROCM10_BUILD_DIR)/kv_cache.o" "$(ERGO_ROCM10_BUILD_DIR)/ergo_math.o" \
 	  "$(ERGO_ROCM10_BUILD_DIR)/rocm_linear.o" -o "$(ERGO_ROCM10_SERVER_BIN)" $(LDFLAGS)
 
+# The logit probe is memory-bounded independently of the serving prefill size.
+ERGO_ROCM10_PROBE_PREFILL_CHUNK_ROWS ?= 2
 ERGO_ROCM10_LOGIT_PROBE_SRCS = $(filter-out tools/ergo_candidate_compare_probe.c tools/ergo_progress_status.c,$(ERGO_ROCM10_COMPARE_SRCS)) tools/ergo_greedy_logits_probe.c
 ERGO_ROCM10_LOGIT_PROBE_BIN = $(ERGO_ROCM10_BUILD_DIR)/ergo_greedy_logits_probe_rocm10
 .PHONY: ergo-rocm10-build-logit-probe
@@ -361,7 +363,7 @@ ergo-rocm10-build-logit-probe: $(ERGO_ROCM10_LOGIT_PROBE_SRCS) ergo/checkpoint_m
 	@test -x "$(ERGO_ROCM10_HIPCC)" || { echo "ROCm 10.2 hipcc not found: set ERGO_ROCM10_VENV or ERGO_ROCM10_HIPCC" >&2; exit 2; }
 	@set -e; d="$(ERGO_ROCM10_BUILD_DIR)"; mkdir -p "$$d"; \
 	for src in $(ERGO_ROCM10_LOGIT_PROBE_SRCS); do obj=$$(basename "$$src" .c); \
-	  $(CC) $(CFLAGS) -fPIC -DERGO_USE_ROCM -DPREFIX_LAYERS=64 -DERGO_PREFILL_CHUNK_ROWS=2 -I. -Iergo -Iergo/formats -Itests -c "$$src" -o "$$d/$$obj.o"; \
+	  $(CC) $(CFLAGS) -fPIC -DERGO_USE_ROCM -DPREFIX_LAYERS=64 -DERGO_PREFILL_CHUNK_ROWS=$(ERGO_ROCM10_PROBE_PREFILL_CHUNK_ROWS) -DERGO_PROBE_PREFILL_CHUNK_ROWS=$(ERGO_ROCM10_PROBE_PREFILL_CHUNK_ROWS) -I. -Iergo -Iergo/formats -Itests -c "$$src" -o "$$d/$$obj.o"; \
 	done
 	$(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 -I. -c ergo/rocm_linear.hip -o "$(ERGO_ROCM10_BUILD_DIR)/rocm_linear.o"
 	$(ERGO_ROCM10_ENV) "$(ERGO_ROCM10_HIPCC)" --offload-arch=gfx1151 -O2 -ffp-contract=off -std=c++17 \

@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,7 +15,13 @@ int main(void) {
     memset(index_hash, 0x22, sizeof(index_hash));
 
     char package_root[128];
+    char bf16_path[160];
     snprintf(package_root, sizeof(package_root), "missing-overlay-%ld", (long)getpid());
+    snprintf(bf16_path, sizeof(bf16_path), "bf16-slice-advice-%ld.bin", (long)getpid());
+    int bf16_fd = open(bf16_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(bf16_fd >= 0);
+    const off_t bf16_file_bytes = 16 + 256 * 2 * 3 * (off_t)sizeof(uint16_t);
+    assert(ftruncate(bf16_fd, bf16_file_bytes) == 0);
     ergo_weight_provider_t provider;
     assert(ergo_weight_provider_init(&provider, &catalog, "read-only-base",
             package_root, config_hash, index_hash) == 0);
@@ -27,7 +34,8 @@ int main(void) {
     catalog.model_shards.n = 1;
     catalog.model_shards.t[0].name = strdup("layers.1.feed_forward.up_proj");
     assert(catalog.model_shards.t[0].name != NULL);
-    catalog.model_shards.t[0].fd = -1; /* metadata lookup must not read the file */
+    catalog.model_shards.t[0].fd = bf16_fd;
+    catalog.model_shards.t[0].off = 16; /* metadata lookup must not read the file */
     catalog.model_shards.t[0].dtype = 0;
     catalog.model_shards.t[0].ndim = 3;
     catalog.model_shards.t[0].shape[0] = 256;
@@ -42,7 +50,11 @@ int main(void) {
     assert(slice_bytes == 2 * 3 * sizeof(uint16_t));
     assert(slice_meta.dtype == 0 && slice_meta.ndim == 3 &&
            slice_meta.shape[0] == 1 && slice_meta.shape[1] == 2 &&
-           slice_meta.shape[2] == 3 && slice_meta.fd == -1);
+           slice_meta.shape[2] == 3 && slice_meta.fd == bf16_fd);
+    size_t advised_bytes = 0;
+    assert(ergo_weight_provider_advise_bf16_slice(&provider, 1, 42,
+            "layers.1.feed_forward.up_proj", &advised_bytes) == 0);
+    assert(advised_bytes == slice_bytes);
 
     char path[512];
     assert(ergo_weight_provider_ejwf_path(&provider, 1, 42,
@@ -69,6 +81,8 @@ int main(void) {
 
     free(catalog.model_shards.t[0].name);
     free(catalog.model_shards.t);
-    puts("Ergo weight-provider path/identity/metadata fixture passed");
+    close(bf16_fd);
+    unlink(bf16_path);
+    puts("Ergo weight-provider path/identity/metadata/advice fixture passed");
     return 0;
 }
