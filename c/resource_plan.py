@@ -69,7 +69,7 @@ def detect_model_family(config):
     if not isinstance(config, dict):
         return "generic"
 
-    def collect_architecture_text(node, texts):
+    def collect_architecture_text(node, texts, signatures):
         if not isinstance(node, dict):
             return
         architecture_candidates = []
@@ -79,20 +79,24 @@ def detect_model_family(config):
         elif isinstance(architectures, (list, tuple, set)):
             architecture_candidates.extend(str(item) for item in architectures if item is not None)
         model_type = str(node.get("model_type") or node.get("architecture") or "")
+        signatures.extend([model_type, *architecture_candidates])
         architecture_text = " ".join([model_type] + architecture_candidates).lower()
         if architecture_text:
             texts.append(architecture_text)
         nested = node.get("text_config")
         if isinstance(nested, dict):
-            collect_architecture_text(nested, texts)
+            collect_architecture_text(nested, texts, signatures)
 
     architecture_texts = []
-    collect_architecture_text(config, architecture_texts)
+    signatures = []
+    collect_architecture_text(config, architecture_texts, signatures)
     combined_text = " ".join(architecture_texts).lower()
     if "qwen3.5" in combined_text or "qwen3" in combined_text or "qwen" in combined_text:
         return "qwen35"
     if "glm" in combined_text:
         return "glm"
+    if any(signature.lower() in ("ergo", "ergoforcausallm") for signature in signatures):
+        return "ergo"
     return "generic"
 
 

@@ -52,6 +52,17 @@ typedef int (*ergo_model_cpu_logits_fn)(void *user, uint64_t first_position,
                                         const int64_t *expected_next_ids,
                                         uint32_t *greedy_token_ids);
 
+/* Called once for every emitted greedy token, including EOS; token_index is
+ * zero-based. Return CONTINUE to proceed, CANCEL to stop after this token, or
+ * any other nonzero value to report an error. */
+typedef int (*ergo_model_cpu_token_fn)(void *user, uint32_t token_id,
+                                       size_t token_index);
+
+enum {
+    ERGO_MODEL_CPU_STREAM_CONTINUE = 0,
+    ERGO_MODEL_CPU_STREAM_CANCEL = 1
+};
+
 typedef struct {
     ergo_model_cpu_embed_fn embed_token;
     ergo_model_cpu_load_layer_fn load_layer;
@@ -116,6 +127,18 @@ int ergo_model_cpu_teacher_forced(ergo_model_cpu_t *model,
                                   const uint32_t *prompt_ids, size_t prompt_count,
                                   const uint32_t *continuation_ids,
                                   size_t continuation_count);
+
+/* Greedy generation calls on_token as each ID is emitted, including EOS.
+ * output_count includes the token delivered to a callback requesting CANCEL.
+ * That request stops after the token and returns STREAM_CANCEL; model state
+ * remains READY and resettable. EOS is never fed back into KV. Returns 0 when
+ * generation finishes normally and -1 on error. */
+int ergo_model_cpu_greedy_stream(ergo_model_cpu_t *model,
+                                 const uint32_t *prompt_ids, size_t prompt_count,
+                                 size_t max_new_tokens,
+                                 const uint32_t *eos_token_ids, size_t eos_count,
+                                 ergo_model_cpu_token_fn on_token,
+                                 void *callback_user, size_t *output_count);
 
 /* Greedy generation returns generated IDs, including any configured EOS ID;
  * an EOS is never fed back into KV. output_capacity must cover max_new_tokens. */

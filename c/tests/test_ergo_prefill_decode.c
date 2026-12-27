@@ -442,6 +442,24 @@ typedef struct {
     float checksum[LAYERS];
 } layer_trace_fixture_t;
 
+typedef struct {
+    uint32_t ids[8];
+    size_t count;
+    size_t cancel_after;
+} token_stream_fixture_t;
+
+static int collect_stream_token(void *opaque, uint32_t token_id,
+                                size_t token_index) {
+    token_stream_fixture_t *stream = opaque;
+    if (!stream || token_index != stream->count ||
+        stream->count >= sizeof(stream->ids) / sizeof(stream->ids[0]))
+        return -1;
+    stream->ids[stream->count++] = token_id;
+    if (stream->cancel_after && stream->count == stream->cancel_after)
+        return ERGO_MODEL_CPU_STREAM_CANCEL;
+    return ERGO_MODEL_CPU_STREAM_CONTINUE;
+}
+
 static int trace_layer(void *opaque, size_t layer, const uint64_t *positions,
                        const float *hidden, size_t rows, size_t width,
                        const ergo_moe_trace_t *moe_trace) {
@@ -657,6 +675,57 @@ int main(void) {
     for (size_t i = 0; i < fixture.output_count; ++i)
         assert(fixture.output[i].expected == -1);
     ergo_model_cpu_free(&greedy);
+
+    reset_observations(&fixture);
+    ergo_model_cpu_t streamed;
+    assert(ergo_model_cpu_init(&streamed, &config, &callbacks, &fixture) == 0);
+    token_stream_fixture_t stream = {0};
+    size_t streamed_count = 0;
+    assert(ergo_model_cpu_greedy_stream(&streamed, prompt, prompt_count, 4,
+            ergo_token_fixture_eos_ids, ERGO_TOKEN_FIXTURE_EOS_COUNT,
+            collect_stream_token, &stream, &streamed_count) == 0);
+    assert(streamed_count == generated_count && stream.count == generated_count);
+    assert(memcmp(stream.ids, generated, generated_count * sizeof(generated[0])) == 0);
+    assert(stream.ids[generated_count - 1] == fixture.eos_token_id);
+    assert(streamed.next_position == prompt_count + 2);
+    assert(streamed.kv[0].count == prompt_count + 2 && streamed.kv[1].count == 2);
+    ergo_model_cpu_free(&streamed);
+
+    /* Cancellation is reported after the emitted token; reset permits reuse. */
+    reset_observations(&fixture);
+    fixture.force_eos_position = UINT64_MAX;
+    ergo_model_cpu_t cancelled;
+    assert(ergo_model_cpu_init(&cancelled, &config, &callbacks, &fixture) == 0);
+    token_stream_fixture_t cancel_stream = {.cancel_after = 3};
+    size_t cancelled_count = 0;
+    assert(ergo_model_cpu_greedy_stream(&cancelled, prompt, prompt_count, 6,
+            ergo_token_fixture_eos_ids, ERGO_TOKEN_FIXTURE_EOS_COUNT,
+            collect_stream_token, &cancel_stream, &cancelled_count) ==
+            ERGO_MODEL_CPU_STREAM_CANCEL);
+    assert(cancelled_count == 3 && cancel_stream.count == 3);
+    assert(cancel_stream.ids[0] == prompt_count &&
+           cancel_stream.ids[1] == prompt_count + 1 &&
+           cancel_stream.ids[2] == prompt_count + 2);
+    assert(cancelled.state == ERGO_MODEL_CPU_READY);
+    assert(cancelled.next_position == prompt_count + 2);
+    assert(cancelled.kv[0].count == prompt_count + 2 && cancelled.kv[1].count == 2);
+
+    ergo_model_cpu_reset(&cancelled);
+    assert(cancelled.state == ERGO_MODEL_CPU_FRESH && cancelled.next_position == 0);
+    reset_observations(&fixture);
+    cancel_stream.count = 0;
+    cancel_stream.cancel_after = 0;
+    size_t reused_count = 0;
+    assert(ergo_model_cpu_greedy_stream(&cancelled, prompt, prompt_count, 3,
+            ergo_token_fixture_eos_ids, ERGO_TOKEN_FIXTURE_EOS_COUNT,
+            collect_stream_token, &cancel_stream, &reused_count) == 0);
+    assert(reused_count == 3 && cancel_stream.count == 3);
+    assert(cancel_stream.ids[0] == prompt_count &&
+           cancel_stream.ids[1] == prompt_count + 1 &&
+           cancel_stream.ids[2] == prompt_count + 2);
+    assert(cancelled.state == ERGO_MODEL_CPU_READY);
+    assert(cancelled.next_position == prompt_count + 2);
+    ergo_model_cpu_free(&cancelled);
 
     reset_observations(&fixture);
     ergo_model_cpu_t rejected;

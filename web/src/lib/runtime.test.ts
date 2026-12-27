@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type { HealthResponse } from "./api"
-import { activeRequests, supportsCacheSlots } from "./runtime"
+import { activeRequests, createMessageId, shouldAutoScrollToBottom, supportsCacheSlots } from "./runtime"
+
+afterEach(() => vi.unstubAllGlobals())
 
 const healthWithActive = (active: boolean | number): HealthResponse => ({
   status: "ok",
@@ -37,5 +39,29 @@ describe("runtime capability normalization", () => {
     expect(supportsCacheSlots({ status: "ok", kv_slots: 4 })).toBe(true)
     expect(supportsCacheSlots({ status: "ok" })).toBe(false)
     expect(supportsCacheSlots(null)).toBe(false)
+  })
+})
+
+describe("conversation auto-scroll policy", () => {
+  it("follows live output only when the reader is already near the bottom", () => {
+    expect(shouldAutoScrollToBottom(2000, 1230, 700)).toBe(true)
+    expect(shouldAutoScrollToBottom(2000, 800, 700)).toBe(false)
+  })
+})
+
+describe("message ID generation", () => {
+  it("uses crypto.randomUUID when available", () => {
+    vi.stubGlobal("crypto", { randomUUID: vi.fn(() => "uuid-123") })
+    expect(createMessageId()).toBe("uuid-123")
+  })
+
+  it("generates distinct IDs without crypto.randomUUID", () => {
+    vi.stubGlobal("crypto", {})
+    const first = createMessageId()
+    const second = createMessageId()
+
+    expect(first).toMatch(/^msg-[\w-]+$/)
+    expect(second).toMatch(/^msg-[\w-]+$/)
+    expect(second).not.toBe(first)
   })
 })

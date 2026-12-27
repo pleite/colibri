@@ -410,17 +410,16 @@ int ergo_model_cpu_teacher_forced(ergo_model_cpu_t *model,
     return 0;
 }
 
-int ergo_model_cpu_greedy(ergo_model_cpu_t *model,
-                          const uint32_t *prompt_ids, size_t prompt_count,
-                          size_t max_new_tokens,
-                          const uint32_t *eos_token_ids, size_t eos_count,
-                          uint32_t *output_ids, size_t output_capacity,
-                          size_t *output_count) {
+int ergo_model_cpu_greedy_stream(ergo_model_cpu_t *model,
+                                 const uint32_t *prompt_ids, size_t prompt_count,
+                                 size_t max_new_tokens,
+                                 const uint32_t *eos_token_ids, size_t eos_count,
+                                 ergo_model_cpu_token_fn on_token,
+                                 void *callback_user, size_t *output_count) {
     if (output_count) *output_count = 0;
-    if (!model || !output_count || prompt_count == 0 ||
+    if (!model || !output_count || !on_token || prompt_count == 0 ||
         !validate_token_sequence(model, prompt_ids, prompt_count) ||
         (eos_count && !eos_token_ids) ||
-        max_new_tokens > output_capacity || (max_new_tokens && !output_ids) ||
         prompt_count > model->config.max_context ||
         max_new_tokens > model->config.max_context - prompt_count) return -1;
     for (size_t i = 0; i < eos_count; ++i)
@@ -430,12 +429,46 @@ int ergo_model_cpu_greedy(ergo_model_cpu_t *model,
     if (ergo_model_cpu_prefill(model, prompt_ids, prompt_count, NULL,
             &next_token) != 0) return -1;
     for (size_t step = 0; step < max_new_tokens; ++step) {
-        output_ids[step] = next_token;
         (*output_count)++;
+        int callback_result = on_token(callback_user, next_token, step);
+        if (callback_result == ERGO_MODEL_CPU_STREAM_CANCEL)
+            return ERGO_MODEL_CPU_STREAM_CANCEL;
+        if (callback_result != ERGO_MODEL_CPU_STREAM_CONTINUE) return -1;
         if (token_is_eos(next_token, eos_token_ids, eos_count) ||
             step + 1 == max_new_tokens) break;
         if (ergo_model_cpu_decode_one(model, next_token, -1, &next_token) != 0)
             return -1;
     }
     return 0;
+}
+
+typedef struct {
+    uint32_t *output_ids;
+    size_t output_capacity;
+} greedy_output_t;
+
+static int store_greedy_token(void *opaque, uint32_t token_id,
+                              size_t token_index) {
+    greedy_output_t *output = opaque;
+    if (!output || token_index >= output->output_capacity) return -1;
+    output->output_ids[token_index] = token_id;
+    return ERGO_MODEL_CPU_STREAM_CONTINUE;
+}
+
+int ergo_model_cpu_greedy(ergo_model_cpu_t *model,
+                          const uint32_t *prompt_ids, size_t prompt_count,
+                          size_t max_new_tokens,
+                          const uint32_t *eos_token_ids, size_t eos_count,
+                          uint32_t *output_ids, size_t output_capacity,
+                          size_t *output_count) {
+    if (output_count) *output_count = 0;
+    if (!output_count || max_new_tokens > output_capacity ||
+        (max_new_tokens && !output_ids)) return -1;
+    greedy_output_t output = {
+        .output_ids = output_ids,
+        .output_capacity = output_capacity,
+    };
+    return ergo_model_cpu_greedy_stream(model, prompt_ids, prompt_count,
+            max_new_tokens, eos_token_ids, eos_count, store_greedy_token,
+            &output, output_count);
 }

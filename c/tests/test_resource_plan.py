@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from resource_plan import GB, analyze_model, build_plan, environment_for_plan, format_plan
+from resource_plan import GB, analyze_model, build_plan, detect_model_family, environment_for_plan, format_plan
 
 
 def write_shard(path, tensors):
@@ -190,6 +190,20 @@ class ResourcePlanTest(unittest.TestCase):
         self.assertFalse(plan["tiers"]["vram"]["unified_memory"])
         env = environment_for_plan(plan)
         self.assertNotIn("COLI_ROCM_UNIFIED", env)
+
+    def test_ergo_model_type_is_detected(self):
+        self.assertEqual(detect_model_family({"model_type": "ergo"}), "ergo")
+
+    def test_ergo_causal_lm_architecture_is_detected(self):
+        self.assertEqual(
+            detect_model_family({"architectures": ["ErgoForCausalLM"]}),
+            "ergo",
+        )
+
+    def test_existing_model_family_classifications_are_preserved(self):
+        self.assertEqual(detect_model_family({"model_type": "glm"}), "glm")
+        self.assertEqual(detect_model_family({"model_type": "qwen3.5"}), "qwen35")
+        self.assertEqual(detect_model_family({}), "generic")
 
     def test_qwen_style_config_uses_aliases_and_layer_fallback(self):
         qwen_model = self.model / "qwen_model"

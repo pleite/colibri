@@ -10,11 +10,14 @@ import os
 import select
 import signal
 import socket
+import sqlite3
+import struct
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -40,9 +43,17 @@ def detect_engine_for_model(model_path, requested_engine=None):
         return HERE / "glm"
     if not isinstance(payload, dict):
         return HERE / "glm"
-    if detect_model_family(payload) == "qwen35":
+    family = detect_model_family(payload)
+    if family == "ergo":
+        configured = os.environ.get("ERGO_EJWF_MXFP4_SERVER")
+        if configured:
+            return Path(configured)
+        return HERE / "build" / "ergo-rocm10" / "ergo_ejwf_mxfp4_server_rocm10"
+    if family == "qwen35":
         return HERE / "qwen35_moe"
     return HERE / "glm"
+
+
 DEFAULT_CORS_ORIGINS = (
     "http://127.0.0.1:5173",
     "http://localhost:5173",
@@ -668,6 +679,29 @@ def generation_options(body, limit):
     return maximum, float(temperature), float(top_p), top_k, seed, logprobs, float(min_p)
 
 
+def ergo_generation_options(body, limit):
+    if body.get("tools") or body.get("functions"):
+        raise APIError(400, "Ergo does not support tools or functions.", "tools",
+                       "unsupported_parameter")
+    if body.get("logprobs") not in (None, False, 0):
+        raise APIError(400, "Ergo does not expose log probabilities.", "logprobs",
+                       "unsupported_parameter")
+    response_format = body.get("response_format")
+    if response_format is not None and response_format != {"type": "text"}:
+        raise APIError(400, "Ergo supports only the text response format.", "response_format",
+                       "unsupported_parameter")
+    greedy = {"temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0, "seed": 0}
+    normalized = dict(body)
+    for name, default in greedy.items():
+        value = body.get(name)
+        if value is not None and value != default:
+            raise APIError(400, f"Ergo supports greedy decoding only; `{name}` must be {default}.",
+                           name, "unsupported_sampling")
+        normalized[name] = default
+    return generation_options(normalized, limit)
+
+
+
 def read_engine_turn(stream, sentinel, on_bytes):
     pending = b""
     while True:
@@ -744,6 +778,578 @@ class Engine:
                 self.process.kill()
 
 
+class ErgoEngine:
+    """Serialized token-ID adapter for the persistent EJWF-MXFP4 worker."""
+
+    MAX_CONTEXT_LIMIT = 65536
+
+    def __init__(self, executable, package, context_limit=65536,
+                 max_output_tokens=1024, tokenizer=None, process_factory=None):
+        if isinstance(context_limit, bool) or not isinstance(context_limit, int) or context_limit < 2:
+            raise ValueError("context_limit must be an integer of at least 2")
+        self.context_limit = min(context_limit, self.MAX_CONTEXT_LIMIT)
+        if (isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int)
+                or max_output_tokens < 1):
+            raise ValueError("max_output_tokens must be a positive integer")
+        self.max_output_tokens = max_output_tokens
+        self.package = Path(package)
+        if tokenizer is None:
+            try:
+                from transformers import AutoTokenizer
+            except ImportError as exc:
+                raise RuntimeError("ErgoEngine requires Transformers to load its local tokenizer") from exc
+            tokenizer = AutoTokenizer.from_pretrained(
+                str(self.package), local_files_only=True, trust_remote_code=False)
+        self.tokenizer = tokenizer
+        try:
+            generation_config = json.loads(
+                (self.package / "generation_config.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"cannot load local generation_config.json: {exc}") from exc
+        eos = generation_config.get("eos_token_id") if isinstance(generation_config, dict) else None
+        if isinstance(eos, int) and not isinstance(eos, bool):
+            eos = [eos]
+        if (not isinstance(eos, list) or not eos
+                or any(isinstance(token, bool) or not isinstance(token, int) or token < 0
+                       for token in eos)
+                or len(set(eos)) != len(eos)):
+            raise RuntimeError("generation_config.json must contain one or more valid eos_token_id values")
+        self.eos_ids = tuple(eos)
+        self.lock = threading.Lock()
+        self._closed = False
+        self._failed = False
+        factory = process_factory or subprocess.Popen
+        try:
+            self.process = factory(
+                [str(executable), str(self.package), str(self.context_limit)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            ready = self._read_line("READY")
+            fields = ready.split()
+            if len(fields) != 3 or fields[0] != "READY":
+                raise RuntimeError(f"invalid Ergo worker READY frame: {ready!r}")
+            worker_context = self._protocol_uint(fields[1], "READY context_limit")
+            self.vocab_size = self._protocol_uint(fields[2], "READY vocab_size")
+            if worker_context != self.context_limit:
+                raise RuntimeError(
+                    f"Ergo worker context limit {worker_context} does not match requested {self.context_limit}")
+            if self.vocab_size < 1:
+                raise RuntimeError("Ergo worker reported an empty vocabulary")
+            if any(token >= self.vocab_size for token in self.eos_ids):
+                raise RuntimeError("generation_config.json EOS token is outside the worker vocabulary")
+        except Exception:
+            process = getattr(self, "process", None)
+            if process is not None:
+                self._terminate_process(process)
+            raise
+
+    @staticmethod
+    def _protocol_uint(value, field):
+        if not value or not value.isascii() or not value.isdecimal():
+            raise RuntimeError(f"invalid Ergo worker {field}: {value!r}")
+        return int(value)
+
+    def _read_line(self, frame_name):
+        line = self.process.stdout.readline()
+        if not line:
+            raise RuntimeError(f"Ergo worker exited while waiting for {frame_name}")
+        try:
+            text = line.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f"non-ASCII Ergo worker {frame_name} frame") from exc
+        if not text.endswith("\n") or "\r" in text:
+            raise RuntimeError(f"malformed Ergo worker {frame_name} line")
+        return text[:-1]
+
+    @staticmethod
+    def _terminate_process(process):
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+        except (OSError, ProcessLookupError):
+            pass
+
+    def prepare_chat(self, messages, enable_thinking=False, reasoning_effort=None):
+        if not isinstance(messages, list) or not messages:
+            raise APIError(400, "`messages` must be a non-empty array.", "messages")
+        if not isinstance(enable_thinking, bool):
+            raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
+        for index, message in enumerate(messages):
+            if not isinstance(message, dict) or not isinstance(message.get("role"), str):
+                raise APIError(400, "Each message must be an object with a string role.",
+                               f"messages.{index}")
+            if message["role"] not in ("system", "developer", "user", "assistant", "tool"):
+                raise APIError(400, f"Unsupported Ergo chat role: {message['role']!r}.",
+                               f"messages.{index}.role", "unsupported_role")
+            content = message.get("content")
+            if isinstance(content, str):
+                if not content.strip():
+                    raise APIError(400, "Message content must not be empty.", f"messages.{index}.content")
+            elif isinstance(content, list):
+                if not content or any(not isinstance(part, dict)
+                                      or part.get("type") not in ("text", "input_text")
+                                      or not isinstance(part.get("text"), str)
+                                      for part in content):
+                    raise APIError(400, "Ergo chat input supports text-only content; multimodal parts are unsupported.",
+                                   f"messages.{index}.content", "unsupported_content_type")
+                if not any(part["text"].strip() for part in content):
+                    raise APIError(400, "Message content must not be empty.", f"messages.{index}.content")
+            else:
+                raise APIError(400, "Ergo chat messages require text content.", f"messages.{index}.content")
+        try:
+            ids = self.tokenizer.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=True,
+                enable_thinking=enable_thinking, reasoning_effort=reasoning_effort)
+        except Exception as exc:
+            raise APIError(400, f"Ergo chat template failed: {exc}", "messages", "template_error") from exc
+        if isinstance(ids, Mapping):
+            ids = ids.get("input_ids")
+        if hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        if isinstance(ids, tuple):
+            ids = list(ids)
+        if isinstance(ids, list) and len(ids) == 1 and isinstance(ids[0], (list, tuple)):
+            ids = list(ids[0])
+        if not isinstance(ids, (list, tuple)) or not ids:
+            raise APIError(400, "Ergo chat template produced an empty or invalid token sequence.", "messages")
+        result = []
+        for token in ids:
+            if isinstance(token, bool) or not isinstance(token, int) or not 0 <= token < self.vocab_size:
+                raise APIError(400, "Ergo chat template produced a token ID outside the worker vocabulary.",
+                               "messages", "invalid_token_id")
+            result.append(token)
+        return result
+
+    def _check_process(self):
+        if self._closed:
+            raise RuntimeError("Ergo worker is closed")
+        if self._failed or self.process.poll() is not None:
+            raise RuntimeError("Ergo worker is not running")
+
+    def _break_process(self):
+        self._failed = True
+        self._terminate_process(self.process)
+
+    def _read_done(self, line, expected_count, last_token, max_tokens, cancel_sent,
+                   prefill_frame_ns):
+        fields = line.split()
+        if len(fields) != 6 or fields[0] != "DONE":
+            raise RuntimeError(f"invalid Ergo worker DONE frame: {line!r}")
+        count, prefill_ns, total_ns = (self._protocol_uint(fields[i], "DONE numeric field")
+                                       for i in (1, 2, 3))
+        status = fields[4]
+        ended_field = fields[5]
+        if (count != expected_count or count < 1 or count > max_tokens
+                or prefill_ns > total_ns or status not in ("ok", "cancelled")
+                or ended_field not in ("0", "1") or prefill_frame_ns != prefill_ns):
+            raise RuntimeError(f"inconsistent Ergo worker DONE frame: {line!r}")
+        ended_on_eos = ended_field == "1"
+        last_is_eos = last_token in self.eos_ids
+        if ended_on_eos != last_is_eos or (status == "cancelled") != cancel_sent:
+            raise RuntimeError(f"inconsistent Ergo worker DONE status: {line!r}")
+        decode_ns = total_ns - prefill_ns
+        return {
+            "prompt_tokens": self._active_prompt_tokens,
+            "completion_tokens": count,
+            "length_limited": status == "ok" and count == max_tokens and not ended_on_eos,
+            "cancelled": status == "cancelled",
+            "prefill_boundary_ms": prefill_ns / 1_000_000,
+            "engine_total_ms": total_ns / 1_000_000,
+            "tokens_per_second": count * 1_000_000_000 / decode_ns if decode_ns else 0.0,
+        }
+
+    def generate(self, prompt_ids, max_tokens, on_text, cache_slot=0, cancel_requested=None,
+                 progress_callback=None):
+        if (isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or cache_slot != 0):
+            raise APIError(400, "ErgoEngine supports cache_slot=0 only.", "cache_slot")
+        if (isinstance(max_tokens, bool) or not isinstance(max_tokens, int)
+                or not 1 <= max_tokens <= self.max_output_tokens):
+            raise APIError(400, f"`max_tokens` must be an integer between 1 and {self.max_output_tokens}.",
+                           "max_tokens")
+        if not isinstance(prompt_ids, (list, tuple)) or not prompt_ids:
+            raise APIError(400, "Ergo prompt token IDs must be a non-empty sequence.", "messages")
+        prompt = []
+        for token in prompt_ids:
+            if (isinstance(token, bool) or not isinstance(token, int)
+                    or not 0 <= token < self.vocab_size):
+                raise APIError(400, "Ergo prompt contains a token ID outside the worker vocabulary.",
+                               "messages", "invalid_token_id")
+            prompt.append(token)
+        if len(prompt) + max_tokens > self.context_limit:
+            raise APIError(400,
+                           f"Prompt plus requested output exceeds the {self.context_limit}-token context limit.",
+                           "max_tokens", "context_length_exceeded")
+        if not callable(on_text):
+            raise APIError(400, "on_text must be callable.")
+        if cancel_requested is not None and not callable(cancel_requested):
+            raise APIError(400, "cancel_requested must be callable.")
+        if progress_callback is not None and not callable(progress_callback):
+            raise APIError(400, "progress_callback must be callable.")
+
+        with self.lock:
+            self._check_process()
+            self._active_prompt_tokens = len(prompt)
+            prompt_frame = struct.pack(f"<{len(prompt)}I", *prompt)
+            eos_frame = struct.pack(f"<{len(self.eos_ids)}I", *self.eos_ids)
+            try:
+                self.process.stdin.write(
+                    f"REQ {len(prompt)} {max_tokens} {len(self.eos_ids)}\n".encode("ascii")
+                    + prompt_frame + eos_frame)
+                self.process.stdin.flush()
+                seen = []
+                decoded = ""
+                emitted = ""
+                cancel_sent = False
+                callback_error = None
+                completed = False
+                prefill_frame_ns = None
+                while True:
+                    line = self._read_line("TOKEN or DONE")
+                    fields = line.split()
+                    if fields and fields[0] == "PREFILL":
+                        if len(fields) != 2 or prefill_frame_ns is not None or seen:
+                            raise RuntimeError(f"invalid Ergo worker PREFILL frame: {line!r}")
+                        prefill_frame_ns = self._protocol_uint(fields[1], "PREFILL duration_ns")
+                        if progress_callback is not None:
+                            try:
+                                progress_callback(prefill_frame_ns / 1_000_000, 0)
+                            except Exception as exc:
+                                callback_error = exc
+                                cancel_sent = True
+                        continue
+                    if fields and fields[0] == "DONE":
+                        stats = self._read_done(line, len(seen), seen[-1] if seen else -1,
+                                                max_tokens, cancel_sent, prefill_frame_ns)
+                        completed = True
+                        if callback_error is not None:
+                            raise callback_error
+                        final_text = decoded
+                        if not final_text.startswith(emitted):
+                            raise RuntimeError("Ergo tokenizer decode changed an already streamed prefix")
+                        suffix = final_text[len(emitted):]
+                        if suffix:
+                            on_text(suffix)
+                        return stats
+                    if (len(fields) != 3 or fields[0] != "TOKEN"):
+                        raise RuntimeError(f"invalid Ergo worker TOKEN frame: {line!r}")
+                    if prefill_frame_ns is None:
+                        raise RuntimeError("Ergo worker emitted TOKEN before PREFILL")
+                    if seen and seen[-1] in self.eos_ids:
+                        raise RuntimeError("Ergo worker emitted a token after EOS")
+                    token = self._protocol_uint(fields[1], "TOKEN id")
+                    index = self._protocol_uint(fields[2], "TOKEN index")
+                    if index != len(seen) or token >= self.vocab_size or index >= max_tokens:
+                        raise RuntimeError(f"invalid Ergo worker token sequence: {line!r}")
+                    seen.append(token)
+                    if token not in self.eos_ids:
+                        decoded_now = self.tokenizer.decode(
+                            [token_id for token_id in seen if token_id not in self.eos_ids],
+                            skip_special_tokens=True,
+                            clean_up_tokenization_spaces=False)
+                        if not isinstance(decoded_now, str):
+                            raise RuntimeError("Ergo tokenizer decode did not return text")
+                        stable = self._common_prefix(decoded, decoded_now)
+                        if stable < len(emitted):
+                            raise RuntimeError("Ergo tokenizer decode changed an already streamed prefix")
+                        decoded = decoded_now
+                        safe_end = max(0, stable - 1)  # hold one code point for byte-fallback stability
+                        if decoded.endswith("\ufffd"):
+                            safe_end = min(safe_end, len(decoded) - 1)
+                        chunk = decoded[len(emitted):safe_end]
+                        if chunk:
+                            try:
+                                on_text(chunk)
+                                emitted += chunk
+                            except Exception as exc:
+                                callback_error = exc
+                                cancel_sent = True
+                    if not cancel_sent and progress_callback is not None:
+                        try:
+                            progress_callback(prefill_frame_ns / 1_000_000, len(seen))
+                        except Exception as exc:
+                            callback_error = exc
+                            cancel_sent = True
+                    if not cancel_sent and cancel_requested is not None:
+                        try:
+                            cancel_sent = bool(cancel_requested())
+                        except Exception as exc:
+                            callback_error = exc
+                            cancel_sent = True
+                    self.process.stdin.write(b"CANCEL\n" if cancel_sent else b"CONTINUE\n")
+                    self.process.stdin.flush()
+            except Exception as exc:
+                if completed or (callback_error is not None and exc is callback_error):
+                    raise
+                self._break_process()
+                raise
+
+    @staticmethod
+    def _common_prefix(left, right):
+        end = min(len(left), len(right))
+        index = 0
+        while index < end and left[index] == right[index]:
+            index += 1
+        return index
+
+    def close(self):
+        with self.lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self.process.stdin and not self.process.stdin.closed:
+                    self.process.stdin.close()
+                if self.process.poll() is None:
+                    try:
+                        self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.process.terminate()
+                        try:
+                            self.process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            self.process.kill()
+                            self.process.wait(timeout=5)
+                if self.process.stdout and not self.process.stdout.closed:
+                    self.process.stdout.close()
+            except (OSError, ProcessLookupError):
+                self._terminate_process(self.process)
+
+
+def default_sessions_db():
+    return Path.home() / ".local" / "state" / "colibri" / "sessions.sqlite3"
+
+
+class SessionStore:
+    MAX_MESSAGES = 500
+    MAX_TEXT_CHARS = 1 << 20
+
+    def __init__(self, path):
+        self.path = str(path)
+        if self.path != ":memory:":
+            database_path = Path(self.path).expanduser()
+            database_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(database_path.parent, 0o700)
+            self.path = str(database_path)
+        self.lock = threading.Lock()
+        self.connection = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        self.connection.execute("PRAGMA busy_timeout = 5000")
+        if self.path != ":memory:":
+            self.connection.execute("PRAGMA journal_mode = WAL")
+            os.chmod(self.path, 0o600)
+        self.connection.execute(
+            "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, messages TEXT NOT NULL)")
+        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(sessions)")}
+        generation_columns = {
+            "generation_status": "TEXT NOT NULL DEFAULT 'idle'",
+            "generation_content": "TEXT NOT NULL DEFAULT ''",
+            "generation_reasoning": "TEXT NOT NULL DEFAULT ''",
+            "generation_metrics": "TEXT NOT NULL DEFAULT '{}'",
+            "generation_finish_reason": "TEXT",
+            "generation_updated_at": "REAL NOT NULL DEFAULT 0",
+            "generation_id": "TEXT NOT NULL DEFAULT ''",
+        }
+        for name, definition in generation_columns.items():
+            if name not in columns:
+                self.connection.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
+        now = time.time()
+        self.connection.execute(
+            "UPDATE sessions SET generation_status = 'interrupted', generation_updated_at = ? "
+            "WHERE generation_status = 'running'", (now,))
+        self.connection.execute(
+            "UPDATE sessions SET generation_updated_at = ? WHERE generation_updated_at = 0", (now,))
+        self.connection.commit()
+
+    @classmethod
+    def validate_messages(cls, messages):
+        if not isinstance(messages, list) or len(messages) > cls.MAX_MESSAGES:
+            raise APIError(400, f"`messages` must be an array of at most {cls.MAX_MESSAGES} items.",
+                           "messages", "invalid_messages")
+        cleaned = []
+        total_chars = 0
+        for index, message in enumerate(messages):
+            param = f"messages.{index}"
+            if not isinstance(message, dict):
+                raise APIError(400, "Each message must be an object.", param, "invalid_messages")
+            message_id = message.get("id")
+            role = message.get("role")
+            content = message.get("content")
+            reasoning = message.get("reasoningContent")
+            if not isinstance(message_id, str) or not message_id or len(message_id) > 128:
+                raise APIError(400, "Message `id` must be a non-empty string of at most 128 characters.",
+                               f"{param}.id", "invalid_messages")
+            if role not in ("user", "assistant", "system"):
+                raise APIError(400, "Message `role` must be user, assistant, or system.",
+                               f"{param}.role", "invalid_messages")
+            if not isinstance(content, str) or len(content) > cls.MAX_TEXT_CHARS:
+                raise APIError(400, "Message `content` must be a string within the size limit.",
+                               f"{param}.content", "invalid_messages")
+            if "reasoningContent" in message and (not isinstance(reasoning, str)
+                                                    or len(reasoning) > cls.MAX_TEXT_CHARS):
+                raise APIError(400, "Message `reasoningContent` must be a string within the size limit.",
+                               f"{param}.reasoningContent", "invalid_messages")
+            total_chars += len(message_id) + len(content) + (len(reasoning) if reasoning else 0)
+            if total_chars > MAX_BODY:
+                raise APIError(400, "Transcript exceeds the total size limit.", "messages",
+                               "invalid_messages")
+            preserved = {"id": message_id, "role": role, "content": content}
+            if reasoning is not None:
+                preserved["reasoningContent"] = reasoning
+            cleaned.append(preserved)
+        return cleaned
+
+    def create(self):
+        session_id = str(uuid.uuid4())
+        now = time.time()
+        with self.lock:
+            self.connection.execute(
+                "INSERT INTO sessions (id, messages, generation_updated_at) VALUES (?, '[]', ?)",
+                (session_id, now))
+            self.connection.commit()
+        return self.get(session_id)
+
+    def get(self, session_id):
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT messages, generation_status, generation_content, generation_reasoning, "
+                "generation_metrics, generation_finish_reason, generation_updated_at, generation_id "
+                "FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if row is None:
+            return None
+        messages = json.loads(row[0])
+        content, reasoning = row[2], row[3]
+        if content or reasoning:
+            candidate = {"id": "generation-" + (row[7] or session_id), "role": "assistant",
+                         "content": content}
+            if reasoning:
+                candidate["reasoningContent"] = reasoning
+            if (messages and messages[-1].get("role") == "assistant"
+                    and content.startswith(messages[-1].get("content", ""))
+                    and reasoning.startswith(messages[-1].get("reasoningContent", ""))):
+                messages[-1] = {**messages[-1], "content": content}
+                if reasoning:
+                    messages[-1]["reasoningContent"] = reasoning
+                else:
+                    messages[-1].pop("reasoningContent", None)
+            else:
+                messages.append(candidate)
+        return {"id": session_id, "messages": messages, "generation": {
+            "status": row[1], "metrics": json.loads(row[4]),
+            "finish_reason": row[5], "updated_at": row[6]}}
+
+    def replace(self, session_id, messages):
+        cleaned = self.validate_messages(messages)
+        serialized = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT generation_status FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if row is None:
+                return False
+            if row[0] == "running":
+                raise APIError(409, "Cannot replace or clear a session while generation is running.",
+                               "session_id", "generation_in_progress")
+            if cleaned:
+                cursor = self.connection.execute("UPDATE sessions SET messages = ? WHERE id = ?",
+                                                 (serialized, session_id))
+            else:
+                cursor = self.connection.execute(
+                    "UPDATE sessions SET messages = ?, generation_status = 'idle', "
+                    "generation_content = '', generation_reasoning = '', generation_metrics = '{}', "
+                    "generation_finish_reason = NULL, generation_id = '', generation_updated_at = ? "
+                    "WHERE id = ?", (serialized, time.time(), session_id))
+            self.connection.commit()
+        return cursor.rowcount != 0
+
+    def begin_generation(self, session_id, request_messages):
+        existing = self.get(session_id)
+        if existing is None:
+            return False
+        incoming = []
+        for item in request_messages if isinstance(request_messages, list) else []:
+            if not isinstance(item, dict) or item.get("role") not in ("user", "assistant", "system"):
+                continue
+            content = item.get("content")
+            if not isinstance(content, str):
+                if isinstance(content, list):
+                    content = "".join(part.get("text", "") for part in content
+                                      if isinstance(part, dict) and isinstance(part.get("text"), str))
+                else:
+                    continue
+            message = {"id": item.get("id") if isinstance(item.get("id"), str)
+                       and item.get("id") else str(uuid.uuid4()),
+                       "role": item["role"], "content": content}
+            reasoning = item.get("reasoningContent")
+            if isinstance(reasoning, str):
+                message["reasoningContent"] = reasoning
+            incoming.append(message)
+        current = existing["messages"]
+        def same_message(left, right):
+            return (left.get("role"), left.get("content"), left.get("reasoningContent", "")) == (
+                right.get("role"), right.get("content"), right.get("reasoningContent", ""))
+
+        # The browser may have already debounced its empty assistant placeholder to the DB.
+        # The OpenAI request intentionally contains only the prompt history, so ignore that
+        # trailing placeholder when matching the request against the stored transcript.
+        current_prefix = current
+        keep_placeholder = False
+        if (current and current[-1].get("role") == "assistant"
+                and not current[-1].get("content")
+                and not current[-1].get("reasoningContent")):
+            current_prefix = current[:-1]
+            keep_placeholder = (len(incoming) == len(current_prefix)
+                                and all(same_message(a, b)
+                                        for a, b in zip(current_prefix, incoming)))
+        if (len(current_prefix) <= len(incoming)
+                and all(same_message(a, b)
+                        for a, b in zip(current_prefix, incoming[:len(current_prefix)]))):
+            merged = (current if keep_placeholder else
+                      current_prefix + incoming[len(current_prefix):])
+        else:
+            overlap = 0
+            for count in range(min(len(current), len(incoming)), 0, -1):
+                if all(same_message(a, b)
+                       for a, b in zip(current[-count:], incoming[:count])):
+                    overlap = count
+                    break
+            merged = current + incoming[overlap:]
+        now = time.time()
+        generation_id = str(uuid.uuid4())
+        if (not merged or merged[-1].get("role") != "assistant"
+                or merged[-1].get("content") or merged[-1].get("reasoningContent")):
+            merged.append({"id": "generation-" + generation_id,
+                           "role": "assistant", "content": ""})
+        cleaned = self.validate_messages(merged)
+        serialized = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+        with self.lock:
+            cursor = self.connection.execute(
+                "UPDATE sessions SET messages = ?, generation_status = 'running', "
+                "generation_content = '', generation_reasoning = '', generation_metrics = '{}', "
+                "generation_finish_reason = NULL, generation_updated_at = ?, generation_id = ? "
+                "WHERE id = ?", (serialized, now, generation_id, session_id))
+            self.connection.commit()
+        return cursor.rowcount != 0
+
+    def update_generation(self, session_id, status, content, reasoning, metrics, finish_reason=None):
+        if status not in ("running", "completed", "cancelled", "interrupted"):
+            raise ValueError("invalid generation status")
+        serialized_metrics = json.dumps(metrics, ensure_ascii=False, separators=(",", ":"))
+        with self.lock:
+            cursor = self.connection.execute(
+                "UPDATE sessions SET generation_status = ?, generation_content = ?, "
+                "generation_reasoning = ?, generation_metrics = ?, generation_finish_reason = ?, "
+                "generation_updated_at = ? WHERE id = ?",
+                (status, content, reasoning, serialized_metrics, finish_reason, time.time(), session_id))
+            self.connection.commit()
+        return cursor.rowcount != 0
+
+    def close(self):
+        with self.lock:
+            self.connection.close()
+
+
 def model_object(model_id, created):
     return {"id": model_id, "object": "model", "created": created, "owned_by": "colibri"}
 
@@ -753,7 +1359,8 @@ class APIServer(ThreadingHTTPServer):
 
     def __init__(self, address, engine, model_id, api_key=None, max_tokens=1024,
                  cors_origins=DEFAULT_CORS_ORIGINS, max_queue=8, queue_timeout=300,
-                 kv_slots=1, model_family="glm", chat_template=None):
+                 kv_slots=1, model_family="glm", chat_template=None, context_window=None,
+                 sessions_db=":memory:"):
         super().__init__(address, APIHandler)
         self.engine = engine
         self.model_id = model_id
@@ -765,6 +1372,37 @@ class APIServer(ThreadingHTTPServer):
         self.created = int(time.time())
         self.model_family = model_family
         self.chat_template = chat_template
+        self.context_window = context_window
+        self.sessions = SessionStore(sessions_db)
+        self._session_cancellation_lock = threading.Lock()
+        self._session_cancellation_events = {}
+        self.max_output_tokens = getattr(engine, "max_output_tokens", max_tokens)
+        self.capabilities = ({"greedy_only": True, "sampling_supported": False}
+                             if model_family == "ergo" else
+                             {"greedy_only": False, "sampling_supported": True})
+
+    def register_session_cancellation(self, session_id):
+        event = threading.Event()
+        with self._session_cancellation_lock:
+            self._session_cancellation_events[session_id] = event
+        return event
+
+    def request_session_cancellation(self, session_id):
+        with self._session_cancellation_lock:
+            event = self._session_cancellation_events.get(session_id)
+        if event is None:
+            return False
+        event.set()
+        return True
+
+    def unregister_session_cancellation(self, session_id, event):
+        with self._session_cancellation_lock:
+            if self._session_cancellation_events.get(session_id) is event:
+                self._session_cancellation_events.pop(session_id, None)
+
+    def server_close(self):
+        super().server_close()
+        self.sessions.close()
 
 
 class APIHandler(BaseHTTPRequestHandler):
@@ -792,25 +1430,62 @@ class APIHandler(BaseHTTPRequestHandler):
         if not origin or ("*" not in self.server.cors_origins and origin not in self.server.cors_origins):
             return
         safe_origin = "".join(c for c in origin if c.isprintable() and c not in "\r\n\0")
-        self.send_header("Access-Control-Allow-Origin", "*" if "*" in self.server.cors_origins else safe_origin)
+        exact_origin = origin in self.server.cors_origins
+        self.send_header("Access-Control-Allow-Origin", safe_origin if exact_origin else "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Expose-Headers",
                          "x-request-id, x-colibri-queue-wait-ms, Retry-After")
         self.send_header("Access-Control-Max-Age", "600")
-        if "*" not in self.server.cors_origins:
+        if exact_origin:
+            self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Vary", "Origin")
+
+    @staticmethod
+    def session_cookie(session_id):
+        return {"Set-Cookie": f"colibri_session={session_id}; Max-Age=31536000; "
+                "HttpOnly; SameSite=Lax; Path=/v1"}
+
+    def cookie_session_id(self):
+        matches = []
+        for item in self.headers.get("Cookie", "").split(";"):
+            name, separator, value = item.strip().partition("=")
+            if separator and name == "colibri_session":
+                matches.append(value)
+        if len(matches) != 1:
+            return None
+        try:
+            session_id = str(uuid.UUID(matches[0]))
+        except (ValueError, AttributeError):
+            return None
+        if matches[0] != session_id or self.server.sessions.get(session_id) is None:
+            return None
+        return session_id
 
     def require_auth(self):
         if self.server.api_key and self.headers.get("Authorization") != f"Bearer {self.server.api_key}":
             raise APIError(401, "Invalid or missing API key.", None, "invalid_api_key",
                            "authentication_error")
 
-    def read_json(self):
+    @staticmethod
+    def session_id_from_path(path):
+        raw_id = path.removeprefix("/v1/sessions/")
+        try:
+            session_id = str(uuid.UUID(raw_id))
+        except (ValueError, AttributeError):
+            raise APIError(400, "Session ID must be a UUID.", "session_id", "invalid_session_id")
+        if raw_id != session_id:
+            raise APIError(400, "Session ID must be a canonical UUID.",
+                           "session_id", "invalid_session_id")
+        return session_id
+
+    def read_json(self, allow_empty=False):
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise APIError(400, "Invalid Content-Length header.")
+        if length == 0 and allow_empty:
+            return {}
         if length < 1 or length > MAX_BODY:
             raise APIError(400, f"Request body must be between 1 and {MAX_BODY} bytes.")
         try:
@@ -832,10 +1507,20 @@ class APIHandler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             if path == "/health":
                 self.send_json(200, {"status": "ok", "scheduler": self.server.scheduler.snapshot(),
-                                     "kv_slots": self.server.kv_slots}, request_id)
+                                     "kv_slots": self.server.kv_slots,
+                                     "model_family": self.server.model_family,
+                                     "context_window": self.server.context_window,
+                                     "max_output_tokens": self.server.max_output_tokens,
+                                     "capabilities": self.server.capabilities}, request_id)
                 return
             self.require_auth()
-            if path == "/v1/models":
+            if path.startswith("/v1/sessions/"):
+                session_id = self.session_id_from_path(path)
+                session = self.server.sessions.get(session_id)
+                if session is None:
+                    raise APIError(404, "Session not found.", "session_id", "session_not_found")
+                self.send_json(200, session, request_id, self.session_cookie(session_id))
+            elif path == "/v1/models":
                 self.send_json(200, {"object": "list", "data": [model_object(
                     self.server.model_id, self.server.created)]}, request_id)
             elif path.startswith("/v1/models/") and unquote(path[11:]) == self.server.model_id:
@@ -855,8 +1540,39 @@ class APIHandler(BaseHTTPRequestHandler):
         request_id = "req_" + uuid.uuid4().hex
         try:
             self.require_auth()
-            body = self.read_json()
             path = urlsplit(self.path).path
+            body = self.read_json(allow_empty=path == "/v1/sessions")
+            if path == "/v1/sessions":
+                session = self.server.sessions.create()
+                self.send_json(201, session, request_id, self.session_cookie(session["id"]))
+                return
+            if path.startswith("/v1/sessions/") and path.endswith("/cancel"):
+                session_id = self.session_id_from_path(path[:-len("/cancel")].rstrip("/"))
+                if self.cookie_session_id() != session_id:
+                    raise APIError(403, "Session cookie does not match the requested session.",
+                                   "session_id", "session_mismatch")
+                session = self.server.sessions.get(session_id)
+                if session is None:
+                    raise APIError(404, "Session not found.", "session_id", "session_not_found")
+                if not self.server.request_session_cancellation(session_id):
+                    if session["generation"]["status"] in ("idle", "completed", "cancelled", "interrupted"):
+                        self.send_json(200, session, request_id, self.session_cookie(session_id))
+                        return
+                    raise APIError(409, "No active generation can be cancelled yet.",
+                                   "session_id", "generation_not_active")
+                self.send_json(202, {"id": session_id, "generation": {
+                    "status": "cancelling", "metrics": session["generation"]["metrics"],
+                    "finish_reason": None,
+                    "updated_at": time.time()}}, request_id, self.session_cookie(session_id))
+                return
+            if path.startswith("/v1/sessions/"):
+                session_id = self.session_id_from_path(path)
+                messages = body.get("messages")
+                if not self.server.sessions.replace(session_id, messages):
+                    raise APIError(404, "Session not found.", "session_id", "session_not_found")
+                self.send_json(200, self.server.sessions.get(session_id), request_id,
+                               self.session_cookie(session_id))
+                return
             if path == "/v1/embeddings":
                 self.embeddings(body, request_id)
                 return
@@ -882,8 +1598,19 @@ class APIHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
-    def generation(self, body, prompt, request_id, chat, enable_thinking=False):
-        maximum, temperature, top_p, top_k, seed, logprobs, min_p = generation_options(body, self.server.max_tokens)
+    def generation(self, body, prompt, request_id, chat, enable_thinking=False,
+                   prompt_encoding_ms=0.0, request_started=None):
+        is_ergo = self.server.model_family == "ergo"
+        if is_ergo and not chat:
+            raise APIError(400, "Ergo supports chat completions only; `/v1/completions` is unsupported.",
+                           "prompt", "unsupported_endpoint")
+        options = (ergo_generation_options(body, self.server.max_tokens) if is_ergo else
+                   generation_options(body, self.server.max_tokens))
+        maximum, temperature, top_p, top_k, seed, logprobs, min_p = options
+        if is_ergo and len(prompt) + maximum > self.server.context_window:
+            raise APIError(400,
+                           f"Prompt plus requested output exceeds the {self.server.context_window}-token context limit.",
+                           "max_completion_tokens", "context_length_exceeded")
         response_format = body.get("response_format")
         tools = (body.get("tools") or body.get("functions") or None) if chat else None
         # colibri-specific extension: select a per-request KV-cache slot for continued generation.
@@ -902,20 +1629,131 @@ class APIHandler(BaseHTTPRequestHandler):
         id_prefix = "chatcmpl-" if chat else "cmpl-"
         completion_id = id_prefix + uuid.uuid4().hex
         created = int(time.time())
+        request_started = time.monotonic() if request_started is None else request_started
+        first_visible_at = [None]
+        session_id = self.cookie_session_id() if chat else None
+        session_content = [""]
+        session_reasoning = [""]
+        session_metrics = [{}]
+        session_cancel_event = [None]
+        queue_wait_value = [0.0]
         is_qwen = self.server.model_family == "qwen35"
         _parse_tools = parse_tool_calls_qwen if is_qwen else parse_tool_calls
         # Determine the tool-call start marker for streaming suppression
         tc_start_marker = "<tool_call>" if is_qwen else BOX_START
 
-        with self.server.scheduler.admit(self.client_disconnected) as queue_wait:
+        def mark_first_visible():
+            if first_visible_at[0] is None:
+                first_visible_at[0] = time.monotonic()
+
+        def partial_usage(prefill_ms=None, completion_tokens=0):
+            prompt_tokens = len(prompt) if is_ergo else 0
+            usage = {"prompt_tokens": prompt_tokens,
+                     "completion_tokens": completion_tokens,
+                     "total_tokens": prompt_tokens + completion_tokens}
+            if is_ergo:
+                usage.update({
+                    "context_window": self.server.context_window,
+                    "context_used_tokens": prompt_tokens + completion_tokens,
+                    "queue_wait_ms": queue_wait_value[0] * 1000,
+                    "prompt_encoding_ms": prompt_encoding_ms,
+                    "ttft_ms": ((first_visible_at[0] - request_started) * 1000
+                                if first_visible_at[0] is not None else None),
+                    "prefill_boundary_ms": prefill_ms,
+                    "prefill_timing_kind": "prefill_boundary_not_kernel_only",
+                    "engine_total_ms": None,
+                    "decode_stream_ms": None,
+                    "tokens_per_second": None,
+                })
+            return usage
+
+        def persist_session(status="running", finish_reason=None):
+            if session_id:
+                self.server.sessions.update_generation(
+                    session_id, status, session_content[0], session_reasoning[0],
+                    session_metrics[0], finish_reason)
+                if status != "running" and session_cancel_event[0] is not None:
+                    self.server.unregister_session_cancellation(session_id, session_cancel_event[0])
+                    session_cancel_event[0] = None
+
+        def progress_update(prefill_ms, completed_tokens):
+            metrics = partial_usage(prefill_ms, completed_tokens)
+            session_metrics[0] = metrics
+            persist_session()
+            if stream and include_usage:
+                event([], metrics)
+
+        def save_content(text):
+            if session_id and text:
+                session_content[0] += text
+                persist_session()
+
+        def save_reasoning(text):
+            if session_id and text:
+                session_reasoning[0] += text
+                persist_session()
+
+        def run_engine(on_text, streamed=False):
+            try:
+                if is_ergo:
+                    return self.server.engine.generate(
+                        prompt, maximum, on_text, cache_slot=0,
+                        cancel_requested=(
+                            (lambda: session_cancel_event[0] is not None
+                             and session_cancel_event[0].is_set())
+                            if streamed and session_id else
+                            self.client_disconnected if streamed else None),
+                        progress_callback=progress_update)
+                return self.server.engine.generate(
+                    prompt, maximum, temperature, top_p, on_text, cache_slot,
+                    top_k=top_k, seed=seed, min_p=min_p)
+            except Exception:
+                persist_session("interrupted")
+                raise
+
+        def add_ergo_stats(stats, queue_wait):
+            if not is_ergo:
+                return
+            prefill_ms = stats["prefill_boundary_ms"]
+            engine_total_ms = stats["engine_total_ms"]
+            stats.update({
+                "context_window": self.server.context_window,
+                "context_used_tokens": stats["prompt_tokens"] + stats["completion_tokens"],
+                "queue_wait_ms": queue_wait * 1000,
+                "prompt_encoding_ms": prompt_encoding_ms,
+                "ttft_ms": ((first_visible_at[0] - request_started) * 1000
+                            if first_visible_at[0] is not None else None),
+                "prefill_timing_kind": "prefill_boundary_not_kernel_only",
+                "decode_stream_ms": max(0.0, engine_total_ms - prefill_ms),
+            })
+
+        with self.server.scheduler.admit(None if session_id else self.client_disconnected) as queue_wait:
+            queue_wait_value[0] = queue_wait
+            if session_id:
+                if not self.server.sessions.begin_generation(session_id, body.get("messages")):
+                    session_id = None
+                else:
+                    session_metrics[0] = partial_usage()
+                    if is_ergo and stream:
+                        session_cancel_event[0] = self.server.register_session_cancellation(session_id)
+                    persist_session()
             queue_headers = {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000))}
             if not stream:
                 output = []
-                stats = self.server.engine.generate(
-                    prompt, maximum, temperature, top_p, output.append, cache_slot,
-                    top_k=top_k, seed=seed, min_p=min_p)
+                def collect_output(text):
+                    if text:
+                        mark_first_visible()
+                    output.append(text)
+                    if session_id:
+                        reasoning_part, content_part = split_thinking("".join(output))
+                        session_content[0] = content_part
+                        session_reasoning[0] = reasoning_part
+                        persist_session()
+                stats = run_engine(collect_output)
+                add_ergo_stats(stats, queue_wait)
                 text = "".join(output)
-                length_finish = "length" if stats["length_limited"] else "stop"
+                length_finish = ("cancelled" if stats.get("cancelled") else
+                                 "length" if stats["length_limited"] else "stop")
                 choice_logprobs = build_logprobs(text, logprobs) if logprobs else None
                 if chat and tools:
                     content, calls = _parse_tools(text, tools)
@@ -932,9 +1770,16 @@ class APIHandler(BaseHTTPRequestHandler):
                         message["reasoning_content"] = reasoning
                     choice = {"index": 0, "message": message, "logprobs": choice_logprobs,
                               "finish_reason": length_finish}
+                    finish = length_finish
                 else:
                     choice = {"index": 0, "text": text, "logprobs": choice_logprobs,
                               "finish_reason": length_finish}
+                    finish = length_finish
+                if chat and session_id:
+                    session_content[0] = content or ""
+                    session_reasoning[0] = reasoning if not tools else ""
+                    session_metrics[0] = self.usage(stats)
+                    persist_session("cancelled" if finish == "cancelled" else "completed", finish)
                 self.send_json(200, {"id": completion_id, "object": object_name, "created": created,
                     "model": self.server.model_id, "choices": [choice], "usage": self.usage(stats)},
                     request_id, queue_headers)
@@ -994,12 +1839,18 @@ class APIHandler(BaseHTTPRequestHandler):
                         "logprobs": None, "finish_reason": None}])
 
             def emit_content(text):
+                if text:
+                    mark_first_visible()
+                    save_content(text)
                 choice = ({"index": 0, "delta": {"content": text}, "logprobs": None,
                            "finish_reason": None} if chat else
                           {"index": 0, "text": text, "logprobs": None, "finish_reason": None})
                 event([choice])
 
             def emit_reasoning(text):
+                if text:
+                    mark_first_visible()
+                    save_reasoning(text)
                 event([{"index": 0, "delta": {"reasoning_content": text},
                         "logprobs": None, "finish_reason": None}])
 
@@ -1030,9 +1881,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     if flush:
                         emit_content(sp["buf"][:flush])
                         sp["buf"] = sp["buf"][flush:]
-                stats = self.server.engine.generate(
-                    prompt, maximum, temperature, top_p, emit_tools, cache_slot,
-                    top_k=top_k, seed=seed, min_p=min_p)
+                stats = run_engine(emit_tools, streamed=True)
                 if not sp["tool"] and sp["buf"]:
                     emit_content(sp["buf"])             # no tool call happened: flush held tail
                 _content, calls = _parse_tools("".join(raw), tools)
@@ -1041,7 +1890,8 @@ class APIHandler(BaseHTTPRequestHandler):
                              "type": "function", "function": {"name": tc["function"]["name"],
                              "arguments": tc["function"]["arguments"]}}]},
                             "logprobs": None, "finish_reason": None}])
-                finish = "tool_calls" if calls else ("length" if stats["length_limited"] else "stop")
+                finish = "tool_calls" if calls else ("cancelled" if stats.get("cancelled") else
+                        ("length" if stats["length_limited"] else "stop"))
             elif chat and enable_thinking:
                 # Stream reasoning_content for <think> blocks then content after </think>
                 ts = {"in_think": False, "seen_close": False, "buf": ""}
@@ -1087,25 +1937,27 @@ class APIHandler(BaseHTTPRequestHandler):
                                 emit_reasoning(ts["buf"][:flush])
                                 ts["buf"] = ts["buf"][flush:]
                             break
-                stats = self.server.engine.generate(
-                    prompt, maximum, temperature, top_p, emit_thinking, cache_slot,
-                    top_k=top_k, seed=seed, min_p=min_p)
+                stats = run_engine(emit_thinking, streamed=True)
                 # Flush any remaining buffer
                 if ts["buf"]:
                     if ts["seen_close"] or not ts["in_think"]:
                         emit_content(ts["buf"])
                     else:
                         emit_reasoning(ts["buf"])
-                finish = "length" if stats["length_limited"] else "stop"
+                finish = ("cancelled" if stats.get("cancelled") else
+                          "length" if stats["length_limited"] else "stop")
             else:
                 def emit_plain(chunk):
                     if dbg_echo:
                         sys.stderr.write(chunk); sys.stderr.flush()
                     emit_content(chunk)
-                stats = self.server.engine.generate(
-                    prompt, maximum, temperature, top_p, emit_plain, cache_slot,
-                    top_k=top_k, seed=seed, min_p=min_p)
-                finish = "length" if stats["length_limited"] else "stop"
+                stats = run_engine(emit_plain, streamed=True)
+                finish = ("cancelled" if stats.get("cancelled") else
+                          "length" if stats["length_limited"] else "stop")
+            add_ergo_stats(stats, queue_wait)
+            if session_id:
+                session_metrics[0] = self.usage(stats)
+                persist_session("cancelled" if finish == "cancelled" else "completed", finish)
             ka_stop.set()                          # generation done: stop the keepalive pump
             ka_thread.join(timeout=2)
             final_choice = ({"index": 0, "delta": {}, "logprobs": None, "finish_reason": finish}
@@ -1136,8 +1988,22 @@ class APIHandler(BaseHTTPRequestHandler):
     def usage(stats):
         prompt = stats["prompt_tokens"]
         completion = stats["completion_tokens"]
-        return {"prompt_tokens": prompt, "completion_tokens": completion,
-                "total_tokens": prompt + completion}
+        usage = {"prompt_tokens": prompt, "completion_tokens": completion,
+                 "total_tokens": prompt + completion}
+        if "context_window" in stats:
+            usage.update({
+                "context_window": stats["context_window"],
+                "context_used_tokens": stats["context_used_tokens"],
+                "queue_wait_ms": stats["queue_wait_ms"],
+                "prompt_encoding_ms": stats["prompt_encoding_ms"],
+                "ttft_ms": stats["ttft_ms"],
+                "prefill_boundary_ms": stats["prefill_boundary_ms"],
+                "prefill_timing_kind": stats["prefill_timing_kind"],
+                "engine_total_ms": stats["engine_total_ms"],
+                "decode_stream_ms": stats["decode_stream_ms"],
+                "tokens_per_second": stats["tokens_per_second"],
+            })
+        return usage
 
     def embeddings(self, body, request_id):
         """Stub /v1/embeddings endpoint. Returns 501 until a dedicated embedding engine is wired."""
@@ -1159,6 +2025,16 @@ class APIHandler(BaseHTTPRequestHandler):
         enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none"))
         if not isinstance(enable_thinking, bool):
             raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
+        if self.server.model_family == "ergo":
+            ergo_generation_options(body, self.server.max_tokens)
+            request_started = time.monotonic()
+            encode_started = time.monotonic()
+            prompt_ids = self.server.engine.prepare_chat(
+                body.get("messages"), enable_thinking, reasoning_effort)
+            prompt_encoding_ms = (time.monotonic() - encode_started) * 1000
+            self.generation(body, prompt_ids, request_id, True, enable_thinking,
+                            prompt_encoding_ms, request_started)
+            return
         tools = body.get("tools") or body.get("functions") or None
         # A model-provided Jinja chat template (opt-in via COLI_JINJA_CHAT=1) takes
         # precedence over the built-in text renderers for exact-template fidelity.
@@ -1183,7 +2059,8 @@ class APIHandler(BaseHTTPRequestHandler):
 
 def serve(model, host="127.0.0.1", port=8000, model_id="glm-5.2-colibri", api_key=None,
           cap=8, max_tokens=1024, engine=None, env=None, cors_origins=None,
-          max_queue=8, queue_timeout=300, kv_slots=1):
+          max_queue=8, queue_timeout=300, kv_slots=1, context_window=65536,
+          sessions_db=None):
     if not 1 <= max_tokens:
         raise ValueError("max_tokens must be positive")
     if not 1 <= port <= 65535:
@@ -1192,8 +2069,6 @@ def serve(model, host="127.0.0.1", port=8000, model_id="glm-5.2-colibri", api_ke
         raise ValueError("max_queue cannot be negative")
     if queue_timeout <= 0:
         raise ValueError("queue_timeout must be positive")
-    if not 1 <= kv_slots <= 16:
-        raise ValueError("kv_slots must be between 1 and 16")
     if host not in ("127.0.0.1", "localhost", "::1") and not api_key:
         print("WARNING: API is listening beyond localhost without COLI_API_KEY", file=sys.stderr)
     engine_path = detect_engine_for_model(model, engine)
@@ -1204,10 +2079,22 @@ def serve(model, host="127.0.0.1", port=8000, model_id="glm-5.2-colibri", api_ke
         config_payload = {}
     model_family = detect_model_family(config_payload) if isinstance(config_payload, dict) else "glm"
     chat_template = load_jinja_chat_template(model)
-    runtime = Engine(engine_path,model,cap,max_tokens,env,kv_slots)
+    if model_family == "ergo":
+        if (isinstance(context_window, bool) or not isinstance(context_window, int)
+                or not 2 <= context_window <= ErgoEngine.MAX_CONTEXT_LIMIT):
+            raise ValueError(f"context_window must be between 2 and {ErgoEngine.MAX_CONTEXT_LIMIT}")
+        kv_slots = 1
+        runtime = ErgoEngine(engine_path, model, context_limit=context_window,
+                             max_output_tokens=max_tokens)
+    else:
+        if not 1 <= kv_slots <= 16:
+            raise ValueError("kv_slots must be between 1 and 16")
+        runtime = Engine(engine_path, model, cap, max_tokens, env, kv_slots)
     origins = DEFAULT_CORS_ORIGINS if cors_origins is None else tuple(cors_origins)
     server = APIServer((host, port), runtime, model_id, api_key, max_tokens, origins,
-                       max_queue, queue_timeout, kv_slots, model_family, chat_template)
+                       max_queue, queue_timeout, kv_slots, model_family, chat_template,
+                       context_window if model_family == "ergo" else None,
+                       default_sessions_db() if sessions_db is None else sessions_db)
     print(f"OpenAI-compatible API listening on http://{host}:{port}/v1", file=sys.stderr)
     previous_sigterm = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
@@ -1236,10 +2123,15 @@ def main():
     parser.add_argument("--queue-timeout", type=float,
                         default=float(os.environ.get("COLI_QUEUE_TIMEOUT", "300")))
     parser.add_argument("--kv-slots", type=int, default=int(os.environ.get("COLI_KV_SLOTS", "1")))
+    parser.add_argument("--context-window", type=int,
+                        default=int(os.environ.get("COLI_CONTEXT_WINDOW", "65536")))
+    parser.add_argument("--sessions-db", type=Path, default=default_sessions_db(),
+                        help="SQLite database for browser chat sessions")
     args = parser.parse_args()
     serve(args.model, args.host, args.port, args.model_id, args.api_key,
           args.cap,args.max_tokens,args.engine,cors_origins=args.cors_origin,
-          max_queue=args.max_queue,queue_timeout=args.queue_timeout,kv_slots=args.kv_slots)
+          max_queue=args.max_queue,queue_timeout=args.queue_timeout,kv_slots=args.kv_slots,
+          context_window=args.context_window, sessions_db=args.sessions_db)
 
 
 if __name__ == "__main__":
