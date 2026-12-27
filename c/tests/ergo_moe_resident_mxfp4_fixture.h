@@ -16,7 +16,12 @@ enum {
     RM_INTERMEDIATE = 64,
     RM_SHARED = 32,
     RM_RANK = 512,
+    RM_MXFP4_PACKED_BYTES =
+        RM_HIDDEN * RM_RANK / 2 + RM_HIDDEN * RM_RANK / 32 +
+        RM_RANK * RM_INTERMEDIATE / 2 + RM_RANK * RM_INTERMEDIATE / 32 +
+        RM_RANK * RM_HIDDEN / 2 + RM_RANK * RM_HIDDEN / 32,
     RM_EXPERTS = 16,
+    RM_SELECTED_EXPERTS = 14,
     RM_TOP_K = 8,
     RM_ROWS = 2,
     RM_ROUTES = RM_ROWS * RM_TOP_K,
@@ -496,7 +501,7 @@ static void resident_mxfp4_cpu_test(void) {
     {
         const uint8_t identity[32] = {0x19};
         ergo_rocm_backend_t *rocm = ergo_rocm_backend_create(
-            8u * 131072u, identity, identity);
+            8u * RM_MXFP4_PACKED_BYTES, identity, identity);
         assert(rocm);
         ergo_compute_backend_t gpu_api = ergo_rocm_backend_interface(rocm);
         ergo_compute_backend_stats_t stats;
@@ -544,11 +549,11 @@ static void resident_mxfp4_cpu_test(void) {
                (unsigned long long)stats.ejwf_kernel_launches);
         ergo_rocm_backend_destroy(rocm);
 
-        /* One decoded factor fits in the cache. Group preflight must roll back
+        /* One packed factor fits in the cache. Group preflight must roll back
          * its pins and execute the bounded synchronous subpath without losing
          * the device-resident route outputs. */
         ergo_rocm_backend_t *pressure = ergo_rocm_backend_create(
-            131072u, identity, identity);
+            RM_MXFP4_PACKED_BYTES, identity, identity);
         assert(pressure);
         gpu_api = ergo_rocm_backend_interface(pressure);
         resident_reset_provider_counts(&provider);
@@ -576,11 +581,42 @@ static void resident_mxfp4_cpu_test(void) {
                (unsigned long long)stats.ejwf_kernel_launches);
         ergo_rocm_backend_destroy(pressure);
 
+        /* Fail one grouped cache acquisition, then require the subsequent
+         * serial fallback to use each expert's own route/norm metadata. */
+        ergo_rocm_backend_t *acquire_fallback = ergo_rocm_backend_create(
+            8u * RM_MXFP4_PACKED_BYTES, identity, identity);
+        assert(acquire_fallback);
+        gpu_api = ergo_rocm_backend_interface(acquire_fallback);
+        assert(ergo_rocm_backend_test_fail_mxfp4_moe_group_acquire_once(
+                   acquire_fallback) == 0);
+        resident_reset_provider_counts(&provider);
+        assert(ergo_moe_forward_forced_routes_with_backend(&shape, &layer,
+                residual, RM_ROWS, route_ids, RM_ROUTES, route_weights, RM_ROUTES,
+                resident_load_expert, resident_release_expert, &provider,
+                resident_output, RM_ROWS * RM_HIDDEN, &gpu_trace,
+                &gpu_api) == 0);
+        assert(memcmp(oracle_experts, resident_experts,
+                      sizeof(oracle_experts)) == 0);
+        assert(memcmp(oracle_routed, resident_routed,
+                      sizeof(oracle_routed)) == 0);
+        for (size_t i = 0; i < RM_ROWS * RM_HIDDEN; ++i)
+            assert(fabsf(oracle_output[i] - resident_output[i]) < 1e-6f);
+        assert(ergo_rocm_backend_get_stats(acquire_fallback, &stats) == 0);
+        assert(stats.ejwf_mxfp4_moe_group_calls == 2 &&
+               stats.ejwf_mxfp4_moe_sync_fallback_experts == RM_GROUP_MAX &&
+               stats.ejwf_mxfp4_forward_calls == RM_SELECTED_EXPERTS &&
+               stats.ejwf_mxfp4_moe_finish_calls == 1 &&
+               stats.transient_bytes_current == 0 &&
+               stats.device_accounting_errors == 0);
+        printf("ROCm resident-MoE transient-acquire fallback passed experts=%llu\n",
+               (unsigned long long)stats.ejwf_mxfp4_moe_sync_fallback_experts);
+        ergo_rocm_backend_destroy(acquire_fallback);
+
         /* Fail after the first batched projection kernel is queued. The callback
          * must drain work and release cache leases; the MoE caller must then abort
          * the transaction, release provider pins, and permit a clean retry. */
         ergo_rocm_backend_t *fault = ergo_rocm_backend_create(
-            8u * 131072u, identity, identity);
+            8u * RM_MXFP4_PACKED_BYTES, identity, identity);
         assert(fault);
         gpu_api = ergo_rocm_backend_interface(fault);
         assert(ergo_rocm_backend_test_fail_mxfp4_moe_after_enqueue(fault) == 0);

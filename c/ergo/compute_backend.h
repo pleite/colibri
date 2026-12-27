@@ -88,6 +88,12 @@ typedef struct {
     uint64_t ejwf_mxfp4_factor_upload_bytes;
     uint64_t ejwf_mxfp4_decode_launches;
     uint64_t ejwf_mxfp4_forward_calls;
+    size_t ejwf_mxfp4_packed_resident_bytes;
+    size_t ejwf_mxfp4_packed_resident_bytes_peak;
+    uint64_t ejwf_mxfp4_packed_copy_launches;
+    uint64_t ejwf_mxfp4_packed_copy_wait_ns;
+    uint64_t ejwf_mxfp4_packed_copy_wait_calls;
+    uint64_t ejwf_mxfp4_packed_projection_launches;
     size_t ejwf_mxfp4_mapped_host_stage_capacity_bytes;
     uint64_t ejwf_mxfp4_mapped_host_stage_batches;
     uint64_t ejwf_mxfp4_mapped_host_stage_experts;

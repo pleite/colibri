@@ -43,6 +43,8 @@ int ergo_rocm_backend_test_launch_tiled_linear(
     size_t output_width, int weight_layout);
 int ergo_rocm_backend_test_fail_mxfp4_moe_after_enqueue(
     ergo_rocm_backend_t *backend);
+int ergo_rocm_backend_test_fail_mxfp4_moe_group_acquire_once(
+    ergo_rocm_backend_t *backend);
 uint64_t ergo_rocm_backend_test_mxfp4_moe_abort_calls(
     const ergo_rocm_backend_t *backend);
 int ergo_rocm_backend_test_decode_mxfp4(

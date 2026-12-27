@@ -1007,7 +1007,7 @@ static int run_mxfp4_header_cache_hit_compare(
 
 static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
                                      const uint8_t index_sha256[32]) {
-    constexpr size_t cache_bytes = 8192;
+    constexpr size_t cache_bytes = 2176;
     uint8_t payload_a[2176], payload_b[2176];
     ergo_ejwf_mxfp4_view_t view_a, view_b, header_only;
     fill_test_mxfp4_view(&view_a, payload_a, 7);
@@ -1033,6 +1033,21 @@ static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
             index_sha256) != 0) {
         ergo_rocm_backend_destroy(backend);
         return -5;
+    }
+    uint8_t invalid_stage_payload[2176];
+    memcpy(invalid_stage_payload, payload_a, sizeof(invalid_stage_payload));
+    invalid_stage_payload[32 * 32 / 2] = 255;
+    ergo_ejwf_mxfp4_view_t invalid_stage_view = view_a;
+    invalid_stage_view.packed_data = invalid_stage_payload;
+    if (!api.ejwf_mxfp4_factor_cache_stage ||
+        !api.ejwf_mxfp4_factor_cache_pin ||
+        api.ejwf_mxfp4_factor_cache_stage(api.user, &invalid_stage_view) == 0 ||
+        api.ejwf_mxfp4_factor_cache_pin(api.user,
+            &invalid_stage_view.header) != 0 ||
+        ergo_rocm_backend_get_stats(backend, &stats) != 0 ||
+        stats.entries != 0 || stats.ejwf_mxfp4_packed_resident_bytes != 0) {
+        ergo_rocm_backend_destroy(backend);
+        return -6;
     }
     if (!api.ejwf_mxfp4_factor_cache_pin ||
         !api.ejwf_mxfp4_factor_cache_unpin ||
@@ -1068,11 +1083,16 @@ static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
         stats.ejwf_mxfp4_evictions != 2 ||
         stats.ejwf_mxfp4_factor_upload_calls != 3 ||
         stats.ejwf_mxfp4_factor_upload_bytes != 3 * sizeof(payload_a) ||
-        stats.ejwf_mxfp4_decode_launches != 3 ||
+        stats.ejwf_mxfp4_decode_launches != 0 ||
         stats.ejwf_mxfp4_forward_calls != 4 ||
+        stats.ejwf_mxfp4_packed_resident_bytes != cache_bytes ||
+        stats.ejwf_mxfp4_packed_resident_bytes_peak != cache_bytes ||
+        stats.ejwf_mxfp4_packed_copy_launches != 0 ||
+        stats.ejwf_mxfp4_packed_copy_wait_calls != 0 ||
+        stats.ejwf_mxfp4_packed_projection_launches != 16 ||
         stats.ejwf_mxfp4_packed_h2d_calls != 3 ||
         stats.ejwf_mxfp4_packed_h2d_bytes != 3 * sizeof(payload_a) ||
-        stats.ejwf_mxfp4_decode_wait_calls != 3 ||
+        stats.ejwf_mxfp4_decode_wait_calls != 0 ||
         stats.ejwf_mxfp4_forward_input_copy_calls != 4 ||
         stats.ejwf_mxfp4_forward_input_copy_bytes != 4 * sizeof(input) ||
         stats.ejwf_mxfp4_forward_kernel_wait_calls != 4 ||
@@ -1080,7 +1100,8 @@ static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
         stats.ejwf_mxfp4_forward_output_copy_bytes !=
             4 * 2 * 32 * sizeof(float) ||
         stats.ejwf_mxfp4_packed_h2d_ns == 0 ||
-        stats.ejwf_mxfp4_decode_wait_ns == 0 ||
+        stats.ejwf_mxfp4_decode_wait_ns != 0 ||
+        stats.ejwf_mxfp4_packed_copy_wait_ns != 0 ||
         stats.ejwf_mxfp4_forward_input_copy_ns == 0 ||
         stats.ejwf_mxfp4_forward_kernel_wait_ns == 0 ||
         stats.ejwf_mxfp4_forward_output_copy_ns == 0 ||
@@ -1097,13 +1118,13 @@ static int test_mxfp4_operator_cache(const uint8_t config_sha256[32],
         return -4;
     }
     ergo_rocm_backend_destroy(backend);
-    puts("ROCm EJWF-MXFP4 decode, cache hit, pinned eviction, reload, and accounting fixtures passed");
+    puts("ROCm EJWF-MXFP4 packed cache, exact operator, and lifecycle fixtures passed");
     return 0;
 }
 
 static int test_mxfp4_stage_ahead(const uint8_t config_sha256[32],
                                   const uint8_t index_sha256[32]) {
-    constexpr size_t cache_bytes = 16384;
+    constexpr size_t cache_bytes = 4352;
     uint8_t payload_a[2176], payload_b[2176], payload_c[2176];
     ergo_ejwf_mxfp4_view_t view_a, view_b, view_c;
     fill_test_mxfp4_view(&view_a, payload_a, 17);
@@ -1176,8 +1197,13 @@ static int test_mxfp4_stage_ahead(const uint8_t config_sha256[32],
         stats.entries != 2 || stats.current_bytes != cache_bytes ||
         stats.ejwf_mxfp4_misses != 3 || stats.ejwf_mxfp4_hits != 2 ||
         stats.ejwf_mxfp4_evictions != 0 ||
-        stats.ejwf_mxfp4_factor_upload_calls != (mapped_active ? 0u : 2u) ||
-        stats.ejwf_mxfp4_decode_launches != 1 ||
+        stats.ejwf_mxfp4_factor_upload_calls != 2 ||
+        stats.ejwf_mxfp4_decode_launches != 0 ||
+        stats.ejwf_mxfp4_packed_resident_bytes != cache_bytes ||
+        stats.ejwf_mxfp4_packed_resident_bytes_peak != cache_bytes ||
+        stats.ejwf_mxfp4_packed_copy_launches != 1 ||
+        stats.ejwf_mxfp4_packed_copy_wait_calls != 1 ||
+        stats.ejwf_mxfp4_packed_projection_launches != 8 ||
         stats.ejwf_mxfp4_packed_h2d_calls != (mapped_active ? 0u : 1u) ||
         stats.ejwf_mxfp4_packed_h2d_bytes !=
             (mapped_active ? 0u : 2u * sizeof(payload_a)) ||
@@ -1192,7 +1218,7 @@ static int test_mxfp4_stage_ahead(const uint8_t config_sha256[32],
                 2 * sizeof(payload_a)) ||
         stats.ejwf_mxfp4_mapped_host_stage_fallback_batches !=
             (mapped_active ? 0u : 1u) ||
-        stats.ejwf_mxfp4_decode_wait_calls != 1 ||
+        stats.ejwf_mxfp4_decode_wait_calls != 0 ||
         stats.ejwf_mxfp4_forward_input_copy_calls != 2 ||
         stats.ejwf_mxfp4_forward_input_copy_bytes != 2 * sizeof(input) ||
         stats.ejwf_mxfp4_forward_kernel_wait_calls != 2 ||
@@ -1200,7 +1226,9 @@ static int test_mxfp4_stage_ahead(const uint8_t config_sha256[32],
         stats.ejwf_mxfp4_forward_output_copy_bytes !=
             2 * 2 * 32 * sizeof(float) ||
         (!mapped_active && stats.ejwf_mxfp4_packed_h2d_ns == 0) ||
-        stats.ejwf_mxfp4_decode_wait_ns == 0 ||
+        stats.ejwf_mxfp4_decode_wait_calls != 0 ||
+        stats.ejwf_mxfp4_decode_wait_ns != 0 ||
+        stats.ejwf_mxfp4_packed_copy_wait_ns == 0 ||
         stats.transient_bytes_current != 0) goto cleanup;
     for (size_t i = 0; i < ERGO_MXFP4_REUSE_DISTANCE_BUCKETS; ++i)
         reuse_hits += stats.ejwf_mxfp4_reuse_distance_log2[i];
@@ -1213,8 +1241,8 @@ cleanup:
     ergo_rocm_backend_destroy(backend);
     if (result == 0)
         puts(mapped_active
-            ? "ROCm unified-memory MXFP4 staging decoded mapped host payloads without packed H2D"
-            : "ROCm MXFP4 staging used the bounded explicit-H2D fallback");
+            ? "ROCm unified-memory MXFP4 staging copied mapped packed payloads into cache without packed H2D"
+            : "ROCm MXFP4 staging copied packed payloads through the bounded explicit-H2D fallback");
     return result;
 }
 
