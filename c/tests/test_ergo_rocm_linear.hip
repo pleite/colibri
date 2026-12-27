@@ -877,12 +877,16 @@ static int run_mxfp4_and_compare(ergo_compute_backend_t *api,
         mxfp4_reference(view, inputs, rows, expected) != 0 ||
         api->ejwf_mxfp4_factor_forward(api->user, view, inputs, rows,
             actual, rows * 32) != 0) return -1;
-    for (size_t i = 0; i < rows * 32; ++i)
-        if (!isfinite(actual[i]) || fabsf(actual[i] - expected[i]) > 1e-5f) {
+    for (size_t i = 0; i < rows * 32; ++i) {
+        const uint16_t expected_bf16 = f32_to_bf16(expected[i]);
+        const uint16_t actual_bf16 = f32_to_bf16(actual[i]);
+        if (!isfinite(actual[i]) || fabsf(actual[i] - expected[i]) > 1e-5f ||
+            actual_bf16 != expected_bf16) {
             fprintf(stderr, "EJWF-MXFP4 GPU mismatch index=%zu actual=%.9g expected=%.9g\n",
                     i, actual[i], expected[i]);
             return -1;
         }
+    }
     return 0;
 }
 
@@ -896,9 +900,12 @@ static int run_mxfp4_header_cache_hit_compare(
         mxfp4_reference(full_view, inputs, rows, expected) != 0 ||
         api->ejwf_mxfp4_factor_forward(api->user, header_only, inputs, rows,
             actual, rows * 32) != 0) return -1;
-    for (size_t i = 0; i < rows * 32; ++i)
-        if (!isfinite(actual[i]) || fabsf(actual[i] - expected[i]) > 1e-5f)
-            return -1;
+    for (size_t i = 0; i < rows * 32; ++i) {
+        const uint16_t expected_bf16 = f32_to_bf16(expected[i]);
+        const uint16_t actual_bf16 = f32_to_bf16(actual[i]);
+        if (!isfinite(actual[i]) || fabsf(actual[i] - expected[i]) > 1e-5f ||
+            actual_bf16 != expected_bf16) return -1;
+    }
     return 0;
 }
 
